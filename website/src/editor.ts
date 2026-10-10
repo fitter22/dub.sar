@@ -55,7 +55,11 @@ const tabletTheme = EditorView.theme(
   { dark: true },
 );
 
-export function createEditor(parent: HTMLElement, onRun: () => void): EditorView {
+export function createEditor(
+  parent: HTMLElement,
+  onRun: () => void,
+  onDocChange?: () => void,
+): EditorView {
   const extensions: Extension[] = [
     lineNumbers(),
     history(),
@@ -66,6 +70,11 @@ export function createEditor(parent: HTMLElement, onRun: () => void): EditorView
     syntaxHighlighting(tabletHighlight),
     tabletTheme,
     EditorView.lineWrapping,
+    EditorView.updateListener.of((update) => {
+      if (update.docChanged) {
+        onDocChange?.();
+      }
+    }),
     keymap.of([
       { key: "Mod-Enter", run: () => (onRun(), true) },
       indentWithTab,

@@ -50,3 +50,7 @@ jobs:
           test -f website/dist/runtime/sample.wat
           test -f website/dist/runtime/sample.wasm
           test -n "$(find website/dist/runtime -name 'dubsar-*.whl' -print -quit)"
+
+      - name: Run runtime smoke tests
+        working-directory: website
+        run: npm test

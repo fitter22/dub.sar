@@ -1,7 +1,8 @@
-const PYODIDE_INDEX = "https://cdn.jsdelivr.net/pyodide/v0.26.4/full/";
+const PYODIDE_INDEX = "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/";
 
 interface LoadMessage {
   type: "load";
+  runtimeBaseUrl?: string;
 }
 
 interface RunMessage {
@@ -24,15 +25,19 @@ interface PyodideLike {
 }
 
 const scope = globalThis as unknown as {
-  location: { origin: string };
+  location: { origin: string; href: string };
   onmessage: ((event: MessageEvent<Inbound>) => void) | null;
   postMessage: (message: unknown) => void;
 };
 
 let pyodide: PyodideLike | null = null;
 let loading: Promise<void> | null = null;
+let runtimeBase = new URL("runtime/", scope.location.href).href;
 
-async function ensureRuntime(): Promise<void> {
+async function ensureRuntime(base?: string): Promise<void> {
+  if (base) {
+    runtimeBase = base;
+  }
   if (pyodide) {
     return;
   }
@@ -43,10 +48,10 @@ async function ensureRuntime(): Promise<void> {
         loadPyodide: (options: { indexURL: string }) => Promise<PyodideLike>;
       };
       const runtime = await pyodideModule.loadPyodide({ indexURL: PYODIDE_INDEX });
-      const manifestUrl = new URL("/runtime/manifest.json", scope.location.origin).href;
+      const manifestUrl = new URL("manifest.json", runtimeBase).href;
       const manifest = (await (await fetch(manifestUrl)).json()) as { wheel: string };
-      const wheelUrl = new URL(`/runtime/${manifest.wheel}`, scope.location.origin).href;
-      const runnerUrl = new URL("/runtime/runner.py", scope.location.origin).href;
+      const wheelUrl = new URL(manifest.wheel, runtimeBase).href;
+      const runnerUrl = new URL("runner.py", runtimeBase).href;
       await runtime.loadPackage("micropip");
       runtime.globals.set("wheel_url", wheelUrl);
       await runtime.runPythonAsync("import micropip\nawait micropip.install(wheel_url)\n");
@@ -64,7 +69,7 @@ async function ensureRuntime(): Promise<void> {
 scope.onmessage = (event: MessageEvent<Inbound>) => {
   const message = event.data;
   if (message.type === "load") {
-    ensureRuntime()
+    ensureRuntime(message.runtimeBaseUrl)
       .then(() => {
         const version = pyodide?.runPython("__import__('dubsar').__version__") ?? "";
         scope.postMessage({ type: "ready", version });

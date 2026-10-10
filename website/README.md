@@ -2,7 +2,7 @@
 
 Landing page and in-browser playground for DUB.SAR. The page is static. Tablets run in the visitor's browser through Pyodide and a wheel built from this repository.
 
-The site is not deployed yet. See [DEPLOYMENT.md](DEPLOYMENT.md) for the Cloudflare Pages project and [ARCHITECTURE.md](ARCHITECTURE.md) for how execution works. The documentation site at <https://fitter22.github.io/dub.sar/> is separate.
+The site is not deployed yet. See [DEPLOYMENT.md](DEPLOYMENT.md) for self-hosted deployment (ROCK Pi S0 and Cloudflare Tunnel) and release gates, and [ARCHITECTURE.md](ARCHITECTURE.md) for runtime and editor architecture. The documentation site at <https://fitter22.github.io/dub.sar/> is separate.
 
 ## Requirements
 
@@ -21,6 +21,6 @@ npm install
 npm run dev
 ```
 
-`npm run dev` refreshes the example catalog and the wheel, then starts Vite. `npm run build` typechecks and writes `dist/`.
+`npm run dev` refreshes the example catalog and the wheel, then starts Vite. `npm run build` typechecks and writes `dist/`. `npm test` runs the automated runtime smoke test against the built site.
 
 Generated files under `public/catalog.json` and `public/runtime/` are local build output. Do not commit them.

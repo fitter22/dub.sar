@@ -7,7 +7,8 @@
     "prepare-assets": "python3 scripts/prepare_assets.py",
     "dev": "npm run prepare-assets && vite",
     "build": "npm run prepare-assets && tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node scripts/smoke_test.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.18.6",
@@ -18,6 +19,7 @@
     "@lezer/highlight": "^1.2.1"
   },
   "devDependencies": {
+    "pyodide": "^314.0.7",
     "typescript": "^5.9.2",
     "vite": "^6.3.6"
   }

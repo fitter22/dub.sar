@@ -56,6 +56,16 @@ let runTimer = 0;
 let pendingRun = false;
 let baselineSource = "";
 
+function invalidateActiveRun(): void {
+  if (activeRequest !== 0) {
+    activeRequest = 0;
+    window.clearTimeout(runTimer);
+    runTimer = 0;
+    runButton.disabled = false;
+  }
+  pendingRun = false;
+}
+
 function scrollToPlayground(): void {
   const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   document.querySelector("#playground")?.scrollIntoView({
@@ -64,13 +74,20 @@ function scrollToPlayground(): void {
 }
 
 function loadSource(source: string): void {
+  invalidateActiveRun();
   baselineSource = source;
   setEditorText(editor, source);
 }
 
-const editor: EditorView = createEditor(editorHost, () => {
-  void runTablet();
-});
+const editor: EditorView = createEditor(
+  editorHost,
+  () => {
+    void runTablet();
+  },
+  () => {
+    invalidateActiveRun();
+  },
+);
 
 function setStatus(text: string): void {
   status.textContent = text;
@@ -120,32 +137,56 @@ function ensureWorker(): Worker {
     return worker;
   }
   const next = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
-  next.addEventListener("message", (event: MessageEvent<RunResult | { type: string; version?: string; message?: string }>) => {
-    const data = event.data;
-    if (data.type === "ready") {
-      runtimeReady = true;
-      const version = "version" in data ? data.version : "";
-      versionLabel.textContent = version ? `DUB.SAR ${version}` : "DUB.SAR";
-      setStatus("Runtime ready. This tablet runs in your browser.");
-      runButton.disabled = false;
-      if (pendingRun) {
-        runTablet();
+  next.addEventListener(
+    "message",
+    (event: MessageEvent<RunResult | { type: string; version?: string; message?: string }>) => {
+      const data = event.data;
+      if (data.type === "ready") {
+        runtimeReady = true;
+        const version = "version" in data ? data.version : "";
+        versionLabel.textContent = version ? `DUB.SAR ${version}` : "DUB.SAR";
+        setStatus("Runtime ready. This tablet runs in your browser.");
+        runButton.disabled = false;
+        if (pendingRun) {
+          runTablet();
+        }
+        return;
       }
-      return;
-    }
-    if (data.type === "ready-error") {
-      runtimeReady = false;
-      pendingRun = false;
+      if (data.type === "ready-error") {
+        worker?.terminate();
+        worker = null;
+        runtimeReady = false;
+        pendingRun = false;
+        runButton.disabled = false;
+        setStatus(
+          "message" in data && data.message
+            ? `${data.message} Click Run to retry.`
+            : "The runtime failed to load. Click Run to retry.",
+        );
+        return;
+      }
+      if (data.type !== "result" || !("id" in data) || data.id !== activeRequest) {
+        return;
+      }
+      window.clearTimeout(runTimer);
+      runTimer = 0;
+      activeRequest = 0;
       runButton.disabled = false;
-      setStatus("message" in data && data.message ? data.message : "The runtime failed to load.");
-      return;
-    }
-    if (data.type !== "result" || !("id" in data) || data.id !== activeRequest) {
-      return;
-    }
+      showResult(data as RunResult);
+    },
+  );
+  next.addEventListener("error", (event: ErrorEvent) => {
+    worker?.terminate();
+    worker = null;
+    runtimeReady = false;
+    pendingRun = false;
     window.clearTimeout(runTimer);
+    runTimer = 0;
+    activeRequest = 0;
     runButton.disabled = false;
-    showResult(data as RunResult);
+    setStatus(
+      `The runtime encountered an error: ${event.message || "Unknown error"}. Click Run to retry.`,
+    );
   });
   worker = next;
   return next;
@@ -157,7 +198,8 @@ function bootRuntime(): void {
   }
   setStatus("Loading the WebAssembly runtime. The first visit fetches it once.");
   runButton.disabled = true;
-  ensureWorker().postMessage({ type: "load" });
+  const runtimeBaseUrl = new URL("runtime/", document.baseURI).href;
+  ensureWorker().postMessage({ type: "load", runtimeBaseUrl });
 }
 
 function showResult(result: RunResult): void {
@@ -253,6 +295,7 @@ runButton.addEventListener("click", () => {
   runTablet();
 });
 resetButton.addEventListener("click", () => {
+  invalidateActiveRun();
   setEditorText(editor, baselineSource);
   output.replaceChildren();
   setStatus("The editor was restored to the loaded tablet.");
@@ -272,7 +315,8 @@ if (playground) {
   observer.observe(playground);
 }
 
-void fetch("/catalog.json")
+const catalogUrl = new URL("catalog.json", document.baseURI).href;
+void fetch(catalogUrl)
   .then((response) => response.json())
   .then((entries: ExampleEntry[]) => {
     catalog = entries;

@@ -49,6 +49,18 @@ const KEYWORDS = new Set([
   "apply",
 ]);
 
+/**
+ * Approximate lexical highlighting for DUB.SAR tablets in CodeMirror.
+ *
+ * This provides an explicitly lightweight, approximate lexical layer (comments,
+ * strings, numbers, common Scholar keywords, and identifiers) rather than a full
+ * language parser. Cuneiform runs are treated as lexical identifiers/variables
+ * rather than unconditionally styled as keywords, preventing mis-highlighting of
+ * valid cuneiform identifiers (e.g. tablet names or variables).
+ *
+ * Canonical parsing, sign-disambiguation, and execution take place in the
+ * DUB.SAR Python runtime.
+ */
 export const dubsarLanguage = StreamLanguage.define({
   token(stream) {
     if (stream.eatSpace()) {
@@ -65,7 +77,7 @@ export const dubsarLanguage = StreamLanguage.define({
       return "number";
     }
     if (stream.match(/^[\p{Script=Cuneiform}]+/u)) {
-      return "keyword";
+      return "variableName";
     }
     if (stream.match(/^[\p{L}\p{N}_-]+/u)) {
       const word = stream.current().toLowerCase();

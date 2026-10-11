@@ -3,8 +3,14 @@ name: Website
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
+  release:
+    types: [published]
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -54,3 +60,25 @@ jobs:
       - name: Run runtime smoke tests
         working-directory: website
         run: npm test
+
+      - name: Package versioned website distribution
+        run: |
+          VERSION=$(python -c "import sys; sys.path.insert(0, '.'); import dubsar; print(dubsar.__version__)")
+          echo "WEBSITE_VERSION=${VERSION}" >> $GITHUB_ENV
+          tar -czf "dub-sar-website-${VERSION}.tar.gz" -C website dist
+          echo "Created dub-sar-website-${VERSION}.tar.gz"
+
+      - name: Upload website artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dub-sar-website-${{ env.WEBSITE_VERSION }}
+          path: dub-sar-website-*.tar.gz
+          if-no-files-found: error
+
+      - name: Attach distribution to GitHub release
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release upload "$TAG" "dub-sar-website-${WEBSITE_VERSION}.tar.gz" --clobber || true

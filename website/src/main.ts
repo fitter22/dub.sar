@@ -61,6 +61,12 @@ function invalidateActiveRun(): void {
     activeRequest = 0;
     window.clearTimeout(runTimer);
     runTimer = 0;
+    if (worker) {
+      worker.terminate();
+      worker = null;
+      runtimeReady = false;
+      versionLabel.textContent = "Runtime reset";
+    }
     runButton.disabled = false;
   }
   pendingRun = false;
@@ -140,6 +146,9 @@ function ensureWorker(): Worker {
   next.addEventListener(
     "message",
     (event: MessageEvent<RunResult | { type: string; version?: string; message?: string }>) => {
+      if (worker !== next) {
+        return;
+      }
       const data = event.data;
       if (data.type === "ready") {
         runtimeReady = true;
@@ -153,11 +162,13 @@ function ensureWorker(): Worker {
         return;
       }
       if (data.type === "ready-error") {
-        worker?.terminate();
-        worker = null;
-        runtimeReady = false;
-        pendingRun = false;
-        runButton.disabled = false;
+        next.terminate();
+        if (worker === next) {
+          worker = null;
+          runtimeReady = false;
+          pendingRun = false;
+          runButton.disabled = false;
+        }
         setStatus(
           "message" in data && data.message
             ? `${data.message} Click Run to retry.`
@@ -176,7 +187,10 @@ function ensureWorker(): Worker {
     },
   );
   next.addEventListener("error", (event: ErrorEvent) => {
-    worker?.terminate();
+    if (worker !== next) {
+      return;
+    }
+    next.terminate();
     worker = null;
     runtimeReady = false;
     pendingRun = false;

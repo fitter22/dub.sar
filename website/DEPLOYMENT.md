@@ -52,14 +52,14 @@ For production hosting, the recommended architecture pairs a self-hosted static 
 
 ### Origin web server configuration
 
-Install Caddy or Nginx on the ROCK Pi S0 to serve `/var/www/dub-sar` (the contents of `website/dist`):
+Install Caddy or Nginx on the ROCK Pi S0 to serve `/var/www/dub-sar/current` (the symlinked distribution directory):
 
 #### Option A: Caddy (recommended for simplicity)
 
 `/etc/caddy/Caddyfile`:
 ```caddyfile
-:8080 {
-    root * /var/www/dub-sar
+127.0.0.1:8080 {
+    root * /var/www/dub-sar/current
     file_server
     encode gzip zstd
 
@@ -71,6 +71,8 @@ Install Caddy or Nginx on the ROCK Pi S0 to serve `/var/www/dub-sar` (the conten
 }
 ```
 
+Binding explicitly to `127.0.0.1:8080` prevents direct access from the local area network, ensuring `cloudflared` is the only ingress path.
+
 #### Option B: Nginx
 
 `/etc/nginx/sites-available/dub-sar`:
@@ -78,7 +80,7 @@ Install Caddy or Nginx on the ROCK Pi S0 to serve `/var/www/dub-sar` (the conten
 server {
     listen 127.0.0.1:8080;
     server_name _;
-    root /var/www/dub-sar;
+    root /var/www/dub-sar/current;
     index index.html;
 
     location / {
@@ -105,7 +107,7 @@ server {
 
    ingress:
      - hostname: dubsar.example.org
-       service: http://localhost:8080
+       service: http://127.0.0.1:8080
      - service: http_status:404
    ```
 4. Route the hostname to the tunnel:
@@ -118,27 +120,72 @@ server {
    sudo systemctl enable --now cloudflared
    ```
 
-### Pull-based deployment workflow
+### Pull-based atomic deployment workflow
 
-To avoid exposing SSH ports or storing credentials for the home network in GitHub Actions, deployment from CI should follow a pull-based model:
+CI builds a versioned release artifact named `dub-sar-website-${VERSION}.tar.gz` and attaches it both as a GitHub Actions workflow artifact and as a release asset for tagged versions.
 
-1. **GitHub Actions build**: On push to `main`, `.github/workflows/website.yml` builds and tests `website/dist`, creating a release tarball or workflow artifact (`dub-sar-dist.tar.gz`).
-2. **Pull script on ROCK Pi S0**: A cron job or systemd timer runs a lightweight update script:
-   ```bash
-   #!/usr/bin/env bash
-   set -euo pipefail
-   TARGET_DIR="/var/www/dub-sar"
-   TMP_DIR="/tmp/dub-sar-deploy"
+To keep deployments deterministic and genuinely atomic, the ROCK Pi S0 maintains a versioned releases layout where a `current` symlink points to the active release:
 
-   # Download latest release asset from GitHub releases or artifact store
-   mkdir -p "$TMP_DIR"
-   curl -sL https://github.com/fitter22/dub.sar/releases/download/latest/dub-sar-dist.tar.gz -o "$TMP_DIR/dist.tar.gz"
+```
+/var/www/dub-sar/
+    releases/
+        1.0.0/
+            dist/
+        1.0.1/
+            dist/
+    current -> /var/www/dub-sar/releases/1.0.1/dist
+```
 
-   # Extract and atomically replace the served directory
-   tar -xzf "$TMP_DIR/dist.tar.gz" -C "$TMP_DIR"
-   rsync -a --delete "$TMP_DIR/dist/" "$TARGET_DIR/"
-   rm -rf "$TMP_DIR"
-   ```
+An update script deploys new versions atomically by unpacking the release into its own directory and swapping the symlink:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+BASE_DIR="/var/www/dub-sar"
+RELEASES_DIR="$BASE_DIR/releases"
+VERSION="${1:-1.0.0}"
+RELEASE_DIR="$RELEASES_DIR/$VERSION"
+TMP_DIR="/tmp/dub-sar-deploy-$VERSION"
+
+mkdir -p "$RELEASES_DIR" "$TMP_DIR"
+
+# Download the versioned release artifact created by CI
+TARBALL_URL="https://github.com/fitter22/dub.sar/releases/download/v${VERSION}/dub-sar-website-${VERSION}.tar.gz"
+echo "Fetching release $VERSION..."
+if curl -sSL -f "$TARBALL_URL" -o "$TMP_DIR/dist.tar.gz"; then
+    echo "Downloaded release asset from GitHub releases."
+else
+    echo "Release asset not found on GitHub releases; downloading workflow artifact..."
+    gh run download --repo fitter22/dub.sar --name "dub-sar-website-${VERSION}" -D "$TMP_DIR"
+    tar -xzf "$TMP_DIR/dub-sar-website-${VERSION}.tar.gz" -C "$TMP_DIR"
+fi
+
+# Extract into dedicated release directory
+rm -rf "$RELEASE_DIR"
+mkdir -p "$RELEASE_DIR"
+if [ -f "$TMP_DIR/dist.tar.gz" ]; then
+    tar -xzf "$TMP_DIR/dist.tar.gz" -C "$RELEASE_DIR"
+elif [ -d "$TMP_DIR/dist" ]; then
+    cp -r "$TMP_DIR/dist" "$RELEASE_DIR/"
+fi
+
+# Atomically switch the current symlink via temporary link
+ln -sfn "$RELEASE_DIR/dist" "$BASE_DIR/current.tmp"
+mv -Tf "$BASE_DIR/current.tmp" "$BASE_DIR/current"
+
+# Clean up temporary downloads
+rm -rf "$TMP_DIR"
+
+echo "Successfully deployed release $VERSION to $BASE_DIR/current"
+```
+
+Because symlink replacement via `mv -Tf` is atomic on POSIX filesystems, visitors and web servers never observe a partially written directory. Rollback to an earlier version is immediate:
+
+```bash
+ln -sfn "$BASE_DIR/releases/1.0.0/dist" "$BASE_DIR/current.tmp"
+mv -Tf "$BASE_DIR/current.tmp" "$BASE_DIR/current"
+```
 
 ## Alternative: Cloudflare Pages
 

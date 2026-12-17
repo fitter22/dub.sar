@@ -13,6 +13,7 @@ Verifies the mathematical tablet execution model:
 
 import unittest
 
+from dubsar.errors import DubSarWasmCompileError
 from dubsar.interpreter import Interpreter
 from dubsar.ir import Compiler
 from dubsar.lexer import Lexer
@@ -140,7 +141,7 @@ result
         self.assertEqual(scholar_out, tablet_out)
         self.assertEqual(scholar_out, ["10", "20"])
 
-    def test_wasm_compilation_of_redesign_features(self):
+    def test_wasm_rejects_unsupported_redesign_features(self):
         source = """problem
     limit : 10
     best : empty
@@ -149,13 +150,11 @@ result
         retain candidate when c < 5
 result
     best.c
-"""
+        """
         tokens = Lexer(source).tokenize()
         prog = Parser(tokens).parse()
-        wat = compile_to_wat(prog)
-        self.assertIn("(module", wat)
-        self.assertIn("Make Determination", wat)
-        self.assertIn("Retain", wat)
+        with self.assertRaises(DubSarWasmCompileError):
+            compile_to_wat(prog)
 
 
 if __name__ == "__main__":

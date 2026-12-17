@@ -45,8 +45,8 @@ All operations are natively available in both **Scholar Mode** (prefix phrasing)
 | **Append** | `append V to W` | `W V 𒈭` | Appends value $V$ at the next sequential integer index |
 | **Length** | `length of T` | `T 𒁍` | Evaluates to the exact dimensionless integer count of entries |
 | **Removal** | `remove entry K from W` | `W K remove` | Deletes entry $K$ from working tablet $W$ |
-| **First Entry** | `first from T` | `T first` | Retrieves the value of the earliest entry by key sort |
-| **Last Entry** | `last from T` | `T last` | Retrieves the value of the latest entry by key sort |
+| **First Entry** | `seek entry first in T` (alias: `first from T`) | `T first` | Retrieves the value of the earliest entry by key sort |
+| **Last Entry** | `seek entry last in T` (alias: `last from T`) | `T last` | Retrieves the value of the latest entry by key sort |
 | **Nearest Entry** | `seek entry nearest X in T` | `T X 𒊑` | Retrieves the entry whose key is closest to $X$ |
 | **Iteration** | `consider entries of T:` | `consider entries of T:` | Iterates each entry value (bound to `entry` or `v`) |
 | **Keyed Iteration** | `consider K, V of T:` | `consider K, V of T:` | Iterates each key and value pair |
@@ -58,6 +58,7 @@ All operations are natively available in both **Scholar Mode** (prefix phrasing)
 
 - **Strict Immutability**: Modifying, appending to, or removing entries from a persistent archive tablet raises `DubSarImmutableTabletError` (alias `ImmutableTablet`). Persistent records can only be revised by deriving a working tablet and inscribing a new version.
 - **Missing Entry Protection**: Attempting to take a non-existent entry raises `DubSarEntryNotFoundError` (alias `EntryNotFound`).
+- **Empty-Tablet Seek Protection**: Seeking the first, last, or nearest entry from an empty tablet raises `DubSarEntryNotFoundError`.
 - **Exact Rational Guarantee**: Sequence indices, table keys, and values are preserved as exact rationals and quantities. No decimal or floating-point distortion can occur.
 
 ---

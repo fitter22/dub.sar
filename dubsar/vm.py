@@ -381,8 +381,16 @@ class VirtualMachine:
                 self.operand_stack.append(a.ceil())
 
             elif op == OpCode.NEAREST:
-                a = to_quantity(self.operand_stack.pop())
-                self.operand_stack.append(a.nearest())
+                # In postfix form, a tablet and target mean nearest-entry lookup.
+                if len(self.operand_stack) >= 2 and isinstance(
+                    self.operand_stack[-2], (WorkingTablet, TabletVersionInfo, TabletReference)
+                ):
+                    target_val = self.operand_stack.pop()
+                    tablet = self.operand_stack.pop()
+                    self.operand_stack.append(self._eval_seek(tablet, target_val, line=instr.line))
+                else:
+                    a = to_quantity(self.operand_stack.pop())
+                    self.operand_stack.append(a.nearest())
 
             elif op == OpCode.ABS:
                 a = to_quantity(self.operand_stack.pop())

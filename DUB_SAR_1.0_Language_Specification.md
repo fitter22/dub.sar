@@ -1527,7 +1527,8 @@ Working tablets (`kin` / `𒆥`) are mutable, temporary in-memory scratchpads. T
 - `replace entry K in W with V`: Replaces the value at key $K$.
 - `remove entry K from W`: Deletes key $K$ from the working tablet.
 - `K take entry from W`: Retrieves entry for key $K$.
-- `seek entry in W nearest K`: Finds entry whose key is closest to $K$.
+- `seek entry nearest K in W`: Finds the entry whose key is closest to $K$.
+- `seek entry first in W` / `seek entry last in W`: Retrieves the first or last entry by sorted key order. `first from W` / `last from W` are equivalent forms.
 
 Working tablets that are not explicitly inscribed before execution ends evaporate upon program termination.
 
@@ -1676,8 +1677,8 @@ DUB.SAR provides first-class tablet operations in both prefix (Scholar Mode) and
 | **Append** | `append V to W` | `W V 𒈭` | Appends $V$ at the next sequential non-negative integer key. |
 | **Length** | `length of T` | `T 𒁍` | Evaluates to the exact integer count of entries in tablet $T$. |
 | **Removal** | `remove entry K from W` | `W K remove` | Deletes entry $K$ from working tablet $W$. |
-| **Seek First** | `first from T` | `T first` | Retrieves the value of the earliest entry by sorted key order. |
-| **Seek Last** | `last from T` | `T last` | Retrieves the value of the latest entry by sorted key order. |
+| **Seek First** | `seek entry first in T` (alias: `first from T`) | `T first` | Retrieves the value of the earliest entry by sorted key order. |
+| **Seek Last** | `seek entry last in T` (alias: `last from T`) | `T last` | Retrieves the value of the latest entry by sorted key order. |
 | **Seek Nearest**| `seek entry nearest X in T` | `T X 𒊑` | Finds the entry whose numeric key is closest to target $X$. |
 | **Iteration** | `consider entries of T:` | `consider entries of T:` | Iterates each entry, binding the entry value to `entry` (or `v`). |
 | **Keyed Iter** | `consider K, V of T:` | `consider K, V of T:` | Iterates each key-value pair in tablet $T$. |
@@ -1700,6 +1701,7 @@ consult tablet "reciprocals"
 v : take entry 99 from reciprocals   # ERROR: DubSarEntryNotFoundError: Entry 99 not found
 ```
 For approximate mathematical tables, programs use `seek entry nearest target in T` to locate the closest entry without raising an error.
+The first, last, and nearest seek forms raise `DubSarEntryNotFoundError` when the tablet is empty.
 
 ---
 

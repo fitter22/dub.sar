@@ -1631,13 +1631,14 @@ class Parser:
             if self._check(TokenType.ENTRY) or self.current.raw in ("entry", "entries", "pad", "𒉻"):
                 self._advance()
             mode = "nearest"
-            if self._check(TokenType.FIRST) or self.current.raw == "first":
+            mode_word = self.current.raw.lower()
+            if mode_word == "first":
                 self._advance()
                 mode = "first"
-            elif self._check(TokenType.LAST) or self.current.raw == "last":
+            elif mode_word == "last":
                 self._advance()
                 mode = "last"
-            elif self._check(TokenType.NEAREST) or self.current.raw in ("nearest", "round", "ri", "𒊑"):
+            elif mode_word in ("nearest", "round", "ri", "𒊑"):
                 self._advance()
                 mode = "nearest"
             target_expr = None

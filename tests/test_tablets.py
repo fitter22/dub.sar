@@ -319,6 +319,50 @@ result:
         with self.assertRaises(DubSarEntryNotFoundError):
             vm.execute(chunk)
 
+    def test_seek_modes_match_interpreter_and_vm(self):
+        src = """
+problem:
+    working tab
+    put 10 into tab at 1
+    put 40 into tab at 4
+    first_val : seek entry first in tab
+    nearest_val : seek entry nearest 3 in tab
+    postfix_nearest := tab 3 𒊑
+    last_val : seek entry last in tab
+result:
+    first_val
+    nearest_val
+    postfix_nearest
+    last_val
+"""
+        out = self._run_both(src)
+        self.assertEqual(out, ["10", "40", "40", "40"])
+
+    def test_seek_missing_entry_raises_for_interpreter_and_vm(self):
+        seek_forms = (
+            "seek entry nearest 2 in tab",
+            "tab 2 𒊑",
+            "seek entry first in tab",
+            "seek entry last in tab",
+        )
+        for seek_form in seek_forms:
+            with self.subTest(seek_form=seek_form):
+                src = f"""
+problem:
+    working tab
+    missing : {seek_form}
+result:
+    missing
+"""
+                prog = Parser(Lexer(src).tokenize()).parse()
+                SemanticAnalyzer().analyze(prog)
+                chunk = Compiler().compile(prog)
+
+                with self.assertRaises(DubSarEntryNotFoundError):
+                    Interpreter().run(prog)
+                with self.assertRaises(DubSarEntryNotFoundError):
+                    VirtualMachine().execute(chunk)
+
     def test_inscribe_and_consult_sequence(self):
         arc = SQLiteTabletArchive(":memory:")
         src = """

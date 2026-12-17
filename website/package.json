@@ -21,6 +21,6 @@
   "devDependencies": {
     "pyodide": "314.0.7",
     "typescript": "^5.9.2",
-    "vite": "^6.3.6"
+    "vite": "^6.4.6"
   }
 }

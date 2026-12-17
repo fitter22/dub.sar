@@ -20,14 +20,14 @@ RUNTIME_DIR = PUBLIC_DIR / "runtime"
 RUNNER_SRC = REPO_ROOT / "website" / "runtime" / "runner.py"
 
 SAMPLE_SOURCE = """problem
-    width : 3 meter
-    height : 4 meter
+    width : 3
+    height : 4
     w_sq : width width multiply
     h_sq : height height multiply
     hyp_sq : w_sq h_sq add
     hyp : hyp_sq square-root
 result
-    hyp
+    output hyp
 """
 
 

@@ -735,8 +735,20 @@ class Interpreter:
                         v = to_quantity(stack.pop())
                         stack.append(v.ceil())
                     elif op in ("nearest", "round", "ri", "𒊑"):
-                        v = to_quantity(stack.pop())
-                        stack.append(v.nearest())
+                        # In postfix form, a tablet and target mean nearest-entry lookup.
+                        if len(stack) >= 2 and isinstance(
+                            stack[-2], (WorkingTablet, TabletVersionInfo, TabletReference)
+                        ):
+                            target_val = stack.pop()
+                            tablet = stack.pop()
+                            stack.append(
+                                self._eval_seek_entry(
+                                    tablet, target_val, mode="nearest", line=expr.line, col=expr.col
+                                )
+                            )
+                        else:
+                            v = to_quantity(stack.pop())
+                            stack.append(v.nearest())
                     elif op in ("absolute", "abs", "te", "𒋼"):
                         v = to_quantity(stack.pop())
                         stack.append(v.abs())

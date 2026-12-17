@@ -327,18 +327,21 @@ problem:
     put 40 into tab at 4
     first_val : seek entry first in tab
     nearest_val : seek entry nearest 3 in tab
+    postfix_nearest := tab 3 𒊑
     last_val : seek entry last in tab
 result:
     first_val
     nearest_val
+    postfix_nearest
     last_val
 """
         out = self._run_both(src)
-        self.assertEqual(out, ["10", "40", "40"])
+        self.assertEqual(out, ["10", "40", "40", "40"])
 
     def test_seek_missing_entry_raises_for_interpreter_and_vm(self):
         seek_forms = (
             "seek entry nearest 2 in tab",
+            "tab 2 𒊑",
             "seek entry first in tab",
             "seek entry last in tab",
         )

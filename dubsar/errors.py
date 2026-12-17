@@ -102,6 +102,11 @@ class DubSarMathError(DubSarError):
     pass
 
 
+class DubSarWasmCompileError(DubSarError):
+    """The WebAssembly target cannot safely lower a language construct."""
+    pass
+
+
 class DubSarGeometricError(DubSarError):
     """Geometric relationship, orientation, or triangle inconsistency."""
     pass
@@ -210,6 +215,7 @@ __all__ = [
     "DubSarReturnError",
     "DubSarRecipeError",
     "DubSarDeterminationError",
+    "DubSarWasmCompileError",
     "DubSarArchiveError",
     "DubSarTabletNotFoundError",
     "DubSarTabletVersionNotFoundError",

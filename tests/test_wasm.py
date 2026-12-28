@@ -214,6 +214,118 @@ const imports = { env: {
                     Fraction(expected_number.numerator, expected_number.denominator),
                 )
 
+    def test_wasm_literal_outside_int64_fails_with_diagnostic(self):
+        for literal in ("9223372036854775808", "-9223372036854775809"):
+            with self.subTest(literal=literal):
+                source = f"""problem
+    x : {literal}
+result
+    output x
+"""
+                program = Parser(Lexer(source).tokenize()).parse()
+                with self.assertRaises(DubSarWasmCompileError) as raised:
+                    compile_to_wat(program)
+                self.assertIsNotNone(raised.exception.line)
+                self.assertIn("64-bit", raised.exception.message)
+
+    @unittest.skipUnless(shutil.which("wat2wasm") and shutil.which("node"), "requires wabt and Node.js")
+    def test_wasm_overflow_traps_and_exact_wide_intermediates(self):
+        node_script = r"""
+const fs = require('node:fs');
+const output = [];
+const imports = { env: {
+  dubsar_print_str: () => {},
+  dubsar_print_int: value => output.push({ num: String(value), den: '1' }),
+  dubsar_print_rat: (num, den) => output.push({ num: String(num), den: String(den) }),
+  dubsar_input_rat: () => [0n, 1n],
+} };
+(async () => {
+  const loaded = await WebAssembly.instantiate(fs.readFileSync(process.argv[1]), imports);
+  loaded.instance.exports.run();
+  process.stdout.write(JSON.stringify(output));
+})().catch(error => { console.error(error.message); process.exit(1); });
+"""
+
+        def run_wat(source: str):
+            program = Parser(Lexer(source).tokenize()).parse()
+            SemanticAnalyzer().analyze(program)
+            wat = compile_to_wat(program)
+            with tempfile.TemporaryDirectory(prefix="dubsar_wat_ovf_") as tmpdir:
+                wat_path = Path(tmpdir) / "test.wat"
+                wasm_path = Path(tmpdir) / "test.wasm"
+                wat_path.write_text(wat, encoding="utf-8")
+                assembled = subprocess.run(
+                    [shutil.which("wat2wasm"), str(wat_path), "-o", str(wasm_path)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(assembled.returncode, 0, assembled.stderr)
+                return subprocess.run(
+                    [shutil.which("node"), "-e", node_script, str(wasm_path)],
+                    capture_output=True,
+                    text=True,
+                )
+
+        # Wide intermediate arithmetic that reduces cleanly inside signed i64 must match interpreter.
+        exact_source = """problem
+    min_val : -9223372036854775808
+    a : 9000000000000000001 / 6
+    b : 9000000000000000001 / 10
+    diff := a - b
+    big_gt : 0
+    if a > b:
+        big_gt := 1
+    big_lt : 0
+    if b < a:
+        big_lt := 1
+    cross_mul := (9223372036854775806 / 3) * (3 / 9223372036854775806)
+    near_pos := nearest(9223372036854775806 / 9223372036854775807)
+    near_neg := nearest(-9223372036854775806 / 9223372036854775807)
+result
+    output min_val
+    output diff
+    output big_gt
+    output big_lt
+    output cross_mul
+    output near_pos
+    output near_neg
+"""
+        executed = run_wat(exact_source)
+        self.assertEqual(executed.returncode, 0, executed.stderr)
+        actual = json.loads(executed.stdout)
+        self.assertEqual(
+            [Fraction(int(v["num"]), int(v["den"])) for v in actual],
+            [
+                Fraction(-9223372036854775808, 1),
+                Fraction(9000000000000000001, 15),
+                Fraction(1, 1),
+                Fraction(1, 1),
+                Fraction(1, 1),
+                Fraction(1, 1),
+                Fraction(-1, 1),
+            ],
+        )
+
+        # Overflowing operations must trap with unreachable instead of wrapping.
+        overflow_cases = {
+            "mul": "9223372036854775807 * 2",
+            "add": "9223372036854775807 + 1",
+            "sub": "-9223372036854775808 - 1",
+            "div": "9223372036854775807 / (1 / 2)",
+            "den_add": "(1 / 1000000000000) + (1 / 1000000000001)",
+            "neg_min": "-(-9223372036854775808)",
+            "abs_min": "abs(-9223372036854775808)",
+        }
+        for name, expr in overflow_cases.items():
+            with self.subTest(op=name):
+                res = run_wat(f"""problem
+    x : {expr}
+result
+    output x
+""")
+                self.assertNotEqual(res.returncode, 0, f"{name} should trap, got {res.stdout}")
+                self.assertIn("unreachable", res.stderr.lower())
+
     def test_svg_rendering(self):
         svg = render_svg(self.source, title="TEST TABLET")
         self.assertIn("<svg", svg)

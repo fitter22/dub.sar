@@ -7,7 +7,7 @@ DUB.SAR can compile the supported language subset to WebAssembly Text (`.wat`), 
 ## Architecture
 
 - **Stack Operations**: Maps DUB.SAR stack expressions directly to Wasm value stack operations.
-- **Embedded Rational Arithmetic**: Emits internal Wasm functions for 64-bit integer rational addition, subtraction, multiplication, division, and GCD reduction.
+- **Embedded Rational Arithmetic**: Emits internal Wasm functions for bounded 64-bit integer rational addition, subtraction, multiplication, division, comparison, and GCD reduction. Intermediate calculations use exact 128-bit arithmetic and cross-reduction; values that cannot fit in signed 64-bit bounds trap with `unreachable` instead of wrapping. Rational literals outside signed 64-bit bounds are rejected at compile time with `DubSarWasmCompileError`.
 - **Host Interface**: Generated modules import `dubsar_print_str`, `dubsar_print_int`, `dubsar_print_rat`, and `dubsar_input_rat` from the host environment. The input import is reserved but unused by the currently supported subset.
 
 ## Supported Language Subset

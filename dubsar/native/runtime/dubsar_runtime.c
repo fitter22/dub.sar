@@ -3,36 +3,162 @@
  */
 
 #include "dubsar_runtime.h"
+#include <errno.h>
+#include <limits.h>
 
 dubsar_env_t g_dubsar_env = {NULL, 0};
 
 /* ==============================================================================
- * 1. Exact Arbitrary-Precision / 64-Bit Rational Type
+ * 1. Exact Bounded 64-Bit Rational Type (Traps on Overflow)
  * ============================================================================== */
 
-int64_t dubsar_gcd(int64_t a, int64_t b) {
-    if (a < 0) a = -a;
-    if (b < 0) b = -b;
+static void dubsar_overflow_trap(const char *op) {
+    fprintf(stderr, "DUB.SAR Error: Rational arithmetic overflow in %s (exceeds 64-bit signed integer bounds)\n", op);
+    exit(1);
+}
+
+static void dubsar_div_zero_trap(const char *msg) {
+    fprintf(stderr, "DUB.SAR Error: %s\n", msg);
+    exit(1);
+}
+
+static uint64_t dubsar_u64_abs(int64_t v) {
+    return v < 0 ? (uint64_t)(-(v + 1)) + 1ULL : (uint64_t)v;
+}
+
+static uint64_t dubsar_gcd_u64(uint64_t a, uint64_t b) {
     while (b != 0) {
-        int64_t temp = b;
+        uint64_t temp = b;
         b = a % b;
         a = temp;
     }
-    return a == 0 ? 1 : a;
+    return a == 0 ? 1ULL : a;
+}
+
+static int u64_mul_overflow(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a != 0 && b > UINT64_MAX / a) return 1;
+    *out = a * b;
+    return 0;
+}
+
+static dubsar_rat_t dubsar_rat_pack_u64(uint64_t num, uint64_t den, int neg, const char *op) {
+    if (den == 0) {
+        dubsar_div_zero_trap("Division by zero");
+    }
+    if (num == 0) {
+        return (dubsar_rat_t){0, 1};
+    }
+    uint64_t g = dubsar_gcd_u64(num, den);
+    num /= g;
+    den /= g;
+    if (den > (uint64_t)INT64_MAX) {
+        dubsar_overflow_trap(op);
+    }
+    if (neg) {
+        if (num > (uint64_t)INT64_MAX + 1ULL) {
+            dubsar_overflow_trap(op);
+        }
+        int64_t sn = (num == (uint64_t)INT64_MAX + 1ULL) ? INT64_MIN : -(int64_t)num;
+        return (dubsar_rat_t){sn, (int64_t)den};
+    }
+    if (num > (uint64_t)INT64_MAX) {
+        dubsar_overflow_trap(op);
+    }
+    return (dubsar_rat_t){(int64_t)num, (int64_t)den};
+}
+
+int64_t dubsar_gcd(int64_t a, int64_t b) {
+    uint64_t g = dubsar_gcd_u64(dubsar_u64_abs(a), dubsar_u64_abs(b));
+    if (g > (uint64_t)INT64_MAX) {
+        dubsar_overflow_trap("gcd");
+    }
+    return (int64_t)g;
 }
 
 #if DUBSAR_HAS_INT128
-static dubsar_int128_t dubsar_gcd_128(dubsar_int128_t a, dubsar_int128_t b) {
-    if (a < 0) a = -a;
-    if (b < 0) b = -b;
+static dubsar_uint128_t dubsar_u128_abs(dubsar_int128_t v) {
+    return v < 0 ? (dubsar_uint128_t)(-(v + 1)) + (dubsar_uint128_t)1 : (dubsar_uint128_t)v;
+}
+
+static dubsar_uint128_t dubsar_gcd_u128(dubsar_uint128_t a, dubsar_uint128_t b) {
     while (b != 0) {
-        dubsar_int128_t temp = b;
+        dubsar_uint128_t temp = b;
         b = a % b;
         a = temp;
     }
-    return a == 0 ? 1 : a;
+    return a == 0 ? (dubsar_uint128_t)1 : a;
+}
+#else
+static void dubsar_u64_mul_wide(uint64_t a, uint64_t b, uint64_t *hi_out, uint64_t *lo_out) {
+    uint64_t a_lo = a & 0xffffffffULL;
+    uint64_t a_hi = a >> 32;
+    uint64_t b_lo = b & 0xffffffffULL;
+    uint64_t b_hi = b >> 32;
+    uint64_t p0 = a_lo * b_lo;
+    uint64_t p1 = a_lo * b_hi;
+    uint64_t p2 = a_hi * b_lo;
+    uint64_t p3 = a_hi * b_hi;
+    uint64_t mid = (p0 >> 32) + (p1 & 0xffffffffULL) + (p2 & 0xffffffffULL);
+    *lo_out = (p0 & 0xffffffffULL) | (mid << 32);
+    *hi_out = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+}
+
+static void dubsar_u128_divrem_u64(uint64_t hi, uint64_t lo, uint64_t d,
+                                   uint64_t *q_hi_out, uint64_t *q_lo_out, uint64_t *rem_out) {
+    uint64_t q_hi = hi / d;
+    uint64_t rem = hi % d;
+    uint64_t q_lo = 0;
+    for (int bit = 63; bit >= 0; --bit) {
+        uint64_t in_bit = (lo >> bit) & 1ULL;
+        int carry = (rem >> 63) != 0;
+        rem = (rem << 1) | in_bit;
+        if (carry || rem >= d) {
+            rem -= d;
+            q_lo |= (1ULL << bit);
+        }
+    }
+    *q_hi_out = q_hi;
+    *q_lo_out = q_lo;
+    *rem_out = rem;
 }
 #endif
+
+static void dubsar_u64_mul60_divmod(uint64_t a, uint64_t d, uint64_t *q_out, uint64_t *r_out) {
+#if DUBSAR_HAS_INT128
+    dubsar_uint128_t prod = (dubsar_uint128_t)a * (dubsar_uint128_t)60;
+    *q_out = (uint64_t)(prod / (dubsar_uint128_t)d);
+    *r_out = (uint64_t)(prod % (dubsar_uint128_t)d);
+#else
+    uint64_t q = 0;
+    uint64_t r = 0;
+    uint64_t acc_q = 0;
+    uint64_t acc_r = a;
+    unsigned int k = 60U;
+    while (k > 0U) {
+        if (k & 1U) {
+            q += acc_q;
+            if (r >= d - acc_r) {
+                q++;
+                r -= (d - acc_r);
+            } else {
+                r += acc_r;
+            }
+        }
+        k >>= 1U;
+        if (k > 0U) {
+            acc_q *= 2U;
+            if (acc_r >= d - acc_r) {
+                acc_q++;
+                acc_r -= (d - acc_r);
+            } else {
+                acc_r += acc_r;
+            }
+        }
+    }
+    *q_out = q;
+    *r_out = r;
+#endif
+}
 
 dubsar_rat_t dubsar_rat_make(int64_t num, int64_t den) {
     dubsar_rat_t r = {num, den};
@@ -41,99 +167,209 @@ dubsar_rat_t dubsar_rat_make(int64_t num, int64_t den) {
 
 dubsar_rat_t dubsar_rat_reduce(dubsar_rat_t r) {
     if (r.den == 0) {
-        fprintf(stderr, "DUB.SAR Error: Division by zero\n");
-        exit(1);
+        dubsar_div_zero_trap("Division by zero");
     }
     if (r.num == 0) {
         return (dubsar_rat_t){0, 1};
     }
-    if (r.den < 0) {
-        r.num = -r.num;
-        r.den = -r.den;
-    }
-    int64_t g = dubsar_gcd(r.num, r.den);
-    if (g > 1) {
-        r.num /= g;
-        r.den /= g;
-    }
-    return r;
+    int neg = (r.num < 0) ^ (r.den < 0);
+    return dubsar_rat_pack_u64(dubsar_u64_abs(r.num), dubsar_u64_abs(r.den), neg, "rational reduction");
 }
 
 #if DUBSAR_HAS_INT128
-/* Pack an exact 128-bit rational into int64. Values that do not fit are halved until they do,
-   so an approximate magnitude cannot wrap to a negative square. */
-static dubsar_rat_t dubsar_rat_pack(dubsar_int128_t num, dubsar_int128_t den) {
-    if (den == 0 || num == 0) return (dubsar_rat_t){0, 1};
-    dubsar_int128_t g = dubsar_gcd_128(num, den);
-    num /= g;
-    den /= g;
-    if (den < 0) { num = -num; den = -den; }
-    while (num > INT64_MAX || num < INT64_MIN || den > INT64_MAX) {
-        num /= 2;
-        if (den > 1) den /= 2;
-        else break;
+/* Pack an exact 128-bit rational into int64. Never halves or clamps; traps on overflow. */
+static dubsar_rat_t dubsar_rat_pack(dubsar_int128_t num, dubsar_int128_t den, const char *op) {
+    if (den == 0) {
+        dubsar_div_zero_trap("Division by zero");
     }
-    if (den < 1) den = 1;
-    if (num > INT64_MAX) num = INT64_MAX;
-    if (num < INT64_MIN) num = INT64_MIN;
-    return (dubsar_rat_t){(int64_t)num, (int64_t)den};
+    if (num == 0) {
+        return (dubsar_rat_t){0, 1};
+    }
+    int neg = (num < 0) ^ (den < 0);
+    dubsar_uint128_t un = dubsar_u128_abs(num);
+    dubsar_uint128_t ud = dubsar_u128_abs(den);
+    dubsar_uint128_t g = dubsar_gcd_u128(un, ud);
+    un /= g;
+    ud /= g;
+    if (ud > (dubsar_uint128_t)INT64_MAX) {
+        dubsar_overflow_trap(op);
+    }
+    if (neg) {
+        if (un > (dubsar_uint128_t)INT64_MAX + (dubsar_uint128_t)1) {
+            dubsar_overflow_trap(op);
+        }
+        int64_t sn = (un == (dubsar_uint128_t)INT64_MAX + (dubsar_uint128_t)1) ? INT64_MIN : -(int64_t)un;
+        return (dubsar_rat_t){sn, (int64_t)ud};
+    }
+    if (un > (dubsar_uint128_t)INT64_MAX) {
+        dubsar_overflow_trap(op);
+    }
+    return (dubsar_rat_t){(int64_t)un, (int64_t)ud};
+}
+#else
+static dubsar_rat_t dubsar_rat_add_signed(dubsar_rat_t a, dubsar_rat_t b, int flip_b, const char *op) {
+    a = dubsar_rat_reduce(a);
+    b = dubsar_rat_reduce(b);
+    if (a.num == 0) {
+        int nb = (b.num < 0) ^ flip_b;
+        return dubsar_rat_pack_u64(dubsar_u64_abs(b.num), (uint64_t)b.den, nb, op);
+    }
+    if (b.num == 0) {
+        return a;
+    }
+    uint64_t un1 = dubsar_u64_abs(a.num);
+    uint64_t ud1 = (uint64_t)a.den;
+    uint64_t un2 = dubsar_u64_abs(b.num);
+    uint64_t ud2 = (uint64_t)b.den;
+    int s1 = a.num < 0;
+    int s2 = (b.num < 0) ^ flip_b;
+
+    uint64_t g = dubsar_gcd_u64(ud1, ud2);
+    uint64_t d1 = ud2 / g;
+    uint64_t d2 = ud1 / g;
+
+    uint64_t t1_hi, t1_lo, t2_hi, t2_lo;
+    dubsar_u64_mul_wide(un1, d1, &t1_hi, &t1_lo);
+    dubsar_u64_mul_wide(un2, d2, &t2_hi, &t2_lo);
+
+    uint64_t sum_hi, sum_lo;
+    int sum_neg;
+    if (s1 == s2) {
+        sum_neg = s1;
+        sum_lo = t1_lo + t2_lo;
+        sum_hi = t1_hi + t2_hi + (sum_lo < t1_lo ? 1ULL : 0ULL);
+    } else {
+        int t1_ge = (t1_hi > t2_hi) || (t1_hi == t2_hi && t1_lo >= t2_lo);
+        if (t1_ge) {
+            sum_neg = s1;
+            sum_lo = t1_lo - t2_lo;
+            sum_hi = t1_hi - t2_hi - (t1_lo < t2_lo ? 1ULL : 0ULL);
+        } else {
+            sum_neg = s2;
+            sum_lo = t2_lo - t1_lo;
+            sum_hi = t2_hi - t1_hi - (t2_lo < t1_lo ? 1ULL : 0ULL);
+        }
+    }
+
+    if (sum_hi == 0 && sum_lo == 0) {
+        return (dubsar_rat_t){0, 1};
+    }
+
+    uint64_t q_hi, q_lo, rem;
+    dubsar_u128_divrem_u64(sum_hi, sum_lo, g, &q_hi, &q_lo, &rem);
+    uint64_t g2 = dubsar_gcd_u64(rem, g);
+    if (g2 > 1ULL) {
+        dubsar_u128_divrem_u64(sum_hi, sum_lo, g2, &q_hi, &q_lo, &rem);
+    } else {
+        q_hi = sum_hi;
+        q_lo = sum_lo;
+    }
+    if (q_hi != 0) {
+        dubsar_overflow_trap(op);
+    }
+    uint64_t out_den;
+    if (u64_mul_overflow(ud1 / g2, d1, &out_den)) {
+        dubsar_overflow_trap(op);
+    }
+    return dubsar_rat_pack_u64(q_lo, out_den, sum_neg, op);
 }
 #endif
 
 dubsar_rat_t dubsar_rat_add(dubsar_rat_t a, dubsar_rat_t b) {
+    a = dubsar_rat_reduce(a);
+    b = dubsar_rat_reduce(b);
 #if DUBSAR_HAS_INT128
-    dubsar_int128_t num = (dubsar_int128_t)a.num * b.den + (dubsar_int128_t)b.num * a.den;
-    dubsar_int128_t den = (dubsar_int128_t)a.den * b.den;
-    return dubsar_rat_pack(num, den);
+    uint64_t g = dubsar_gcd_u64((uint64_t)a.den, (uint64_t)b.den);
+    dubsar_int128_t d1 = (dubsar_int128_t)((uint64_t)b.den / g);
+    dubsar_int128_t d2 = (dubsar_int128_t)((uint64_t)a.den / g);
+    dubsar_int128_t num = (dubsar_int128_t)a.num * d1 + (dubsar_int128_t)b.num * d2;
+    dubsar_int128_t den = (dubsar_int128_t)a.den * d1;
+    return dubsar_rat_pack(num, den, "addition");
 #else
-    int64_t g = dubsar_gcd(a.den, b.den);
-    int64_t d1 = b.den / g;
-    int64_t d2 = a.den / g;
-    int64_t num = a.num * d1 + b.num * d2;
-    int64_t g2 = dubsar_gcd(num, g);
-    num /= g2;
-    int64_t den = d2 * (b.den / g2);
-    return (dubsar_rat_t){num, den};
+    return dubsar_rat_add_signed(a, b, 0, "addition");
 #endif
 }
 
 dubsar_rat_t dubsar_rat_sub(dubsar_rat_t a, dubsar_rat_t b) {
+    a = dubsar_rat_reduce(a);
+    b = dubsar_rat_reduce(b);
 #if DUBSAR_HAS_INT128
-    dubsar_int128_t num = (dubsar_int128_t)a.num * b.den - (dubsar_int128_t)b.num * a.den;
-    dubsar_int128_t den = (dubsar_int128_t)a.den * b.den;
-    return dubsar_rat_pack(num, den);
+    uint64_t g = dubsar_gcd_u64((uint64_t)a.den, (uint64_t)b.den);
+    dubsar_int128_t d1 = (dubsar_int128_t)((uint64_t)b.den / g);
+    dubsar_int128_t d2 = (dubsar_int128_t)((uint64_t)a.den / g);
+    dubsar_int128_t num = (dubsar_int128_t)a.num * d1 - (dubsar_int128_t)b.num * d2;
+    dubsar_int128_t den = (dubsar_int128_t)a.den * d1;
+    return dubsar_rat_pack(num, den, "subtraction");
 #else
-    return dubsar_rat_add(a, (dubsar_rat_t){-b.num, b.den});
+    return dubsar_rat_add_signed(a, b, 1, "subtraction");
 #endif
 }
 
 dubsar_rat_t dubsar_rat_mul(dubsar_rat_t a, dubsar_rat_t b) {
+    if (a.den == 0 || b.den == 0) {
+        dubsar_div_zero_trap("Division by zero");
+    }
 #if DUBSAR_HAS_INT128
-    dubsar_int128_t num = (dubsar_int128_t)a.num * b.num;
-    dubsar_int128_t den = (dubsar_int128_t)a.den * b.den;
-    return dubsar_rat_pack(num, den);
+    dubsar_int128_t num = (dubsar_int128_t)a.num * (dubsar_int128_t)b.num;
+    dubsar_int128_t den = (dubsar_int128_t)a.den * (dubsar_int128_t)b.den;
+    return dubsar_rat_pack(num, den, "multiplication");
 #else
-    int64_t g1 = dubsar_gcd(a.num, b.den);
-    int64_t g2 = dubsar_gcd(b.num, a.den);
-    int64_t num = (a.num / g1) * (b.num / g2);
-    int64_t den = (a.den / g2) * (b.den / g1);
-    if (den < 0) { num = -num; den = -den; }
-    return (dubsar_rat_t){num, den};
+    if (a.num == 0 || b.num == 0) {
+        return (dubsar_rat_t){0, 1};
+    }
+    int neg = (a.num < 0) ^ (a.den < 0) ^ (b.num < 0) ^ (b.den < 0);
+    uint64_t un1 = dubsar_u64_abs(a.num);
+    uint64_t ud1 = dubsar_u64_abs(a.den);
+    uint64_t un2 = dubsar_u64_abs(b.num);
+    uint64_t ud2 = dubsar_u64_abs(b.den);
+    uint64_t g1 = dubsar_gcd_u64(un1, ud2);
+    uint64_t g2 = dubsar_gcd_u64(un2, ud1);
+    un1 /= g1;
+    ud2 /= g1;
+    un2 /= g2;
+    ud1 /= g2;
+    uint64_t num = 0, den = 0;
+    if (u64_mul_overflow(un1, un2, &num) || u64_mul_overflow(ud1, ud2, &den)) {
+        dubsar_overflow_trap("multiplication");
+    }
+    return dubsar_rat_pack_u64(num, den, neg, "multiplication");
 #endif
 }
 
 dubsar_rat_t dubsar_rat_div(dubsar_rat_t a, dubsar_rat_t b) {
-    if (b.num == 0) {
-        fprintf(stderr, "DUB.SAR Error: Division by zero\n");
-        exit(1);
+    if (a.den == 0 || b.num == 0 || b.den == 0) {
+        dubsar_div_zero_trap("Division by zero");
     }
-    return dubsar_rat_mul(a, (dubsar_rat_t){b.den, b.num});
+#if DUBSAR_HAS_INT128
+    dubsar_int128_t num = (dubsar_int128_t)a.num * (dubsar_int128_t)b.den;
+    dubsar_int128_t den = (dubsar_int128_t)a.den * (dubsar_int128_t)b.num;
+    return dubsar_rat_pack(num, den, "division");
+#else
+    if (a.num == 0) {
+        return (dubsar_rat_t){0, 1};
+    }
+    int neg = (a.num < 0) ^ (a.den < 0) ^ (b.num < 0) ^ (b.den < 0);
+    uint64_t un1 = dubsar_u64_abs(a.num);
+    uint64_t ud1 = dubsar_u64_abs(a.den);
+    uint64_t un2 = dubsar_u64_abs(b.den);
+    uint64_t ud2 = dubsar_u64_abs(b.num);
+    uint64_t g1 = dubsar_gcd_u64(un1, ud2);
+    uint64_t g2 = dubsar_gcd_u64(un2, ud1);
+    un1 /= g1;
+    ud2 /= g1;
+    un2 /= g2;
+    ud1 /= g2;
+    uint64_t num = 0, den = 0;
+    if (u64_mul_overflow(un1, un2, &num) || u64_mul_overflow(ud1, ud2, &den)) {
+        dubsar_overflow_trap("division");
+    }
+    return dubsar_rat_pack_u64(num, den, neg, "division");
+#endif
 }
 
 dubsar_rat_t dubsar_rat_mod(dubsar_rat_t a, dubsar_rat_t b) {
-    if (b.num == 0) {
-        fprintf(stderr, "DUB.SAR Error: Modulo by zero\n");
-        exit(1);
+    if (b.num == 0 || b.den == 0) {
+        dubsar_div_zero_trap("Modulo by zero");
     }
     dubsar_rat_t div_val = dubsar_rat_div(a, b);
     int64_t floor_val = dubsar_rat_floor(div_val);
@@ -142,34 +378,45 @@ dubsar_rat_t dubsar_rat_mod(dubsar_rat_t a, dubsar_rat_t b) {
 }
 
 dubsar_rat_t dubsar_rat_pow(dubsar_rat_t a, int64_t exp) {
+    a = dubsar_rat_reduce(a);
     if (exp == 0) return (dubsar_rat_t){1, 1};
+    uint64_t e = dubsar_u64_abs(exp);
     if (exp < 0) {
         if (a.num == 0) {
             fprintf(stderr, "DUB.SAR Error: Zero cannot be raised to negative power\n");
             exit(1);
         }
-        return dubsar_rat_pow((dubsar_rat_t){a.den, a.num}, -exp);
+        int neg = a.num < 0;
+        a = dubsar_rat_pack_u64((uint64_t)a.den, dubsar_u64_abs(a.num), neg, "exponentiation");
     }
     dubsar_rat_t base = a;
     dubsar_rat_t result = {1, 1};
-    while (exp > 0) {
-        if (exp & 1) result = dubsar_rat_mul(result, base);
-        base = dubsar_rat_mul(base, base);
-        exp >>= 1;
+    while (e > 0) {
+        if (e & 1ULL) result = dubsar_rat_mul(result, base);
+        e >>= 1;
+        if (e > 0) base = dubsar_rat_mul(base, base);
     }
     return result;
 }
 
 dubsar_rat_t dubsar_rat_neg(dubsar_rat_t a) {
+    a = dubsar_rat_reduce(a);
+    if (a.num == INT64_MIN) {
+        dubsar_overflow_trap("negation");
+    }
     return (dubsar_rat_t){-a.num, a.den};
 }
 
 dubsar_rat_t dubsar_rat_abs(dubsar_rat_t a) {
+    a = dubsar_rat_reduce(a);
+    if (a.num == INT64_MIN) {
+        dubsar_overflow_trap("absolute value");
+    }
     return (dubsar_rat_t){a.num < 0 ? -a.num : a.num, a.den};
 }
 
 int64_t dubsar_rat_floor(dubsar_rat_t a) {
-    if (a.den <= 0) return 0;
+    a = dubsar_rat_reduce(a);
     int64_t q = a.num / a.den;
     int64_t r = a.num % a.den;
     if (a.num < 0 && r != 0) q--;
@@ -177,7 +424,7 @@ int64_t dubsar_rat_floor(dubsar_rat_t a) {
 }
 
 int64_t dubsar_rat_ceil(dubsar_rat_t a) {
-    if (a.den <= 0) return 0;
+    a = dubsar_rat_reduce(a);
     int64_t q = a.num / a.den;
     int64_t r = a.num % a.den;
     if (a.num > 0 && r != 0) q++;
@@ -185,40 +432,37 @@ int64_t dubsar_rat_ceil(dubsar_rat_t a) {
 }
 
 int64_t dubsar_rat_nearest(dubsar_rat_t a) {
-    if (a.den <= 0) return 0;
-#if DUBSAR_HAS_INT128
-    dubsar_int128_t num = a.num;
-    dubsar_int128_t den = a.den;
-    if (num >= 0) {
-        return (int64_t)((2 * num + den) / (2 * den));
-    } else {
-        dubsar_int128_t abs_num = -num;
-        dubsar_int128_t abs_res = (2 * abs_num + den) / (2 * den);
-        return (int64_t)(-abs_res);
-    }
-#else
+    a = dubsar_rat_reduce(a);
     int64_t q = a.num / a.den;
-    int64_t r = a.num % a.den;
-    if (r < 0) r = -r;
-    if (2 * r >= a.den) {
+    uint64_t r = dubsar_u64_abs(a.num % a.den);
+    uint64_t den = (uint64_t)a.den;
+    if (r >= den - r) {
         if (a.num >= 0) q++;
         else q--;
     }
     return q;
-#endif
 }
 
 int dubsar_rat_cmp(dubsar_rat_t a, dubsar_rat_t b) {
+    a = dubsar_rat_reduce(a);
+    b = dubsar_rat_reduce(b);
 #if DUBSAR_HAS_INT128
-    dubsar_int128_t diff = (dubsar_int128_t)a.num * b.den - (dubsar_int128_t)b.num * a.den;
-    if (diff < 0) return -1;
-    if (diff > 0) return 1;
+    dubsar_int128_t lhs = (dubsar_int128_t)a.num * (dubsar_int128_t)b.den;
+    dubsar_int128_t rhs = (dubsar_int128_t)b.num * (dubsar_int128_t)a.den;
+    if (lhs < rhs) return -1;
+    if (lhs > rhs) return 1;
     return 0;
 #else
-    dubsar_rat_t d = dubsar_rat_sub(a, b);
-    if (d.num < 0) return -1;
-    if (d.num > 0) return 1;
-    return 0;
+    if (a.num < 0 && b.num >= 0) return -1;
+    if (a.num >= 0 && b.num < 0) return 1;
+    if (a.num == 0 && b.num == 0) return 0;
+    uint64_t lhs_hi, lhs_lo, rhs_hi, rhs_lo;
+    dubsar_u64_mul_wide(dubsar_u64_abs(a.num), (uint64_t)b.den, &lhs_hi, &lhs_lo);
+    dubsar_u64_mul_wide(dubsar_u64_abs(b.num), (uint64_t)a.den, &rhs_hi, &rhs_lo);
+    int mag_cmp = 0;
+    if (lhs_hi < rhs_hi || (lhs_hi == rhs_hi && lhs_lo < rhs_lo)) mag_cmp = -1;
+    else if (lhs_hi > rhs_hi || (lhs_hi == rhs_hi && lhs_lo > rhs_lo)) mag_cmp = 1;
+    return a.num < 0 ? -mag_cmp : mag_cmp;
 #endif
 }
 
@@ -311,29 +555,30 @@ dubsar_rat_t dubsar_rat_sqrt_babylonian(dubsar_rat_t a, int iterations) {
 }
 
 void dubsar_format_sexagesimal(dubsar_rat_t r, char *buf, size_t max_len) {
+    r = dubsar_rat_reduce(r);
     if (r.den == 1) {
         snprintf(buf, max_len, "%lld", (long long)r.num);
         return;
     }
     const char *sign = r.num < 0 ? "-" : "";
-    int64_t abs_num = r.num < 0 ? -r.num : r.num;
-    int64_t whole = abs_num / r.den;
-    int64_t rem = abs_num % r.den;
+    uint64_t abs_num = dubsar_u64_abs(r.num);
+    uint64_t ud = (uint64_t)r.den;
+    uint64_t whole = abs_num / ud;
+    uint64_t rem = abs_num % ud;
 
     char digits[256];
     digits[0] = '\0';
     int count = 0;
     int first = 1;
     while (rem > 0 && count < 10) {
-        rem *= 60;
-        int64_t digit = rem / r.den;
-        rem %= r.den;
+        uint64_t digit = 0;
+        dubsar_u64_mul60_divmod(rem, ud, &digit, &rem);
         char part[32];
         if (first) {
-            snprintf(part, sizeof(part), "%lld", (long long)digit);
+            snprintf(part, sizeof(part), "%llu", (unsigned long long)digit);
             first = 0;
         } else {
-            snprintf(part, sizeof(part), ",%lld", (long long)digit);
+            snprintf(part, sizeof(part), ",%llu", (unsigned long long)digit);
         }
         strncat(digits, part, sizeof(digits) - strlen(digits) - 1);
         count++;
@@ -341,10 +586,11 @@ void dubsar_format_sexagesimal(dubsar_rat_t r, char *buf, size_t max_len) {
     if (first) {
         strncpy(digits, "0", sizeof(digits) - 1);
     }
-    snprintf(buf, max_len, "%s%lld;%s", sign, (long long)whole, digits);
+    snprintf(buf, max_len, "%s%llu;%s", sign, (unsigned long long)whole, digits);
 }
 
 void dubsar_format_canonical_rat(dubsar_rat_t r, char *buf, size_t max_len) {
+    r = dubsar_rat_reduce(r);
     if (r.den == 1) {
         snprintf(buf, max_len, "%lld", (long long)r.num);
         return;
@@ -353,19 +599,21 @@ void dubsar_format_canonical_rat(dubsar_rat_t r, char *buf, size_t max_len) {
         dubsar_format_sexagesimal(r, buf, max_len);
         return;
     }
-    int64_t abs_num = r.num < 0 ? -r.num : r.num;
-    if (abs_num >= r.den) {
-        int64_t whole = r.num / r.den;
-        int64_t rem = abs_num % r.den;
+    uint64_t abs_num = dubsar_u64_abs(r.num);
+    uint64_t ud = (uint64_t)r.den;
+    if (abs_num >= ud) {
+        uint64_t whole = abs_num / ud;
+        uint64_t rem = abs_num % ud;
         if (rem == 0) {
-            snprintf(buf, max_len, "%lld", (long long)whole);
+            snprintf(buf, max_len, "%s%llu", r.num < 0 ? "-" : "", (unsigned long long)whole);
             return;
         }
         if (r.num < 0) {
-            int64_t abs_w = whole < 0 ? -whole : whole;
-            snprintf(buf, max_len, "-(%lld + %lld/%lld)", (long long)abs_w, (long long)rem, (long long)r.den);
+            snprintf(buf, max_len, "-(%llu + %llu/%llu)",
+                     (unsigned long long)whole, (unsigned long long)rem, (unsigned long long)ud);
         } else {
-            snprintf(buf, max_len, "%lld + %lld/%lld", (long long)whole, (long long)rem, (long long)r.den);
+            snprintf(buf, max_len, "%llu + %llu/%llu",
+                     (unsigned long long)whole, (unsigned long long)rem, (unsigned long long)ud);
         }
         return;
     }
@@ -878,7 +1126,11 @@ dubsar_val_t dubsar_val_mod(dubsar_val_t a, dubsar_val_t b) {
 
 dubsar_val_t dubsar_val_pow(dubsar_val_t a, dubsar_val_t b) {
     dubsar_rat_t ra = dubsar_val_to_rat(a);
-    dubsar_rat_t rb = dubsar_val_to_rat(b);
+    dubsar_rat_t rb = dubsar_rat_reduce(dubsar_val_to_rat(b));
+    if (rb.den != 1) {
+        fprintf(stderr, "DUB.SAR Error: Power exponent must be an integer\n");
+        exit(1);
+    }
     dubsar_rat_t res = dubsar_rat_pow(ra, rb.num);
     return dubsar_val_rat(res);
 }
@@ -1278,7 +1530,8 @@ dubsar_tablet_t* dubsar_tablet_dft(dubsar_tablet_t *sig, int inverse) {
     dubsar_rat_t norm = inverse ? (dubsar_rat_t){1, (int64_t)N} : (dubsar_rat_t){1, 1};
 
     for (size_t k = 0; k < N; ++k) {
-        dubsar_directed_t acc = dubsar_directed_make((dubsar_rat_t){0, 1}, NULL, dubsar_direction_from_turn((dubsar_turn_t){{0, 1}}));
+        dubsar_rat_t acc_x = {0, 1};
+        dubsar_rat_t acc_y = {0, 1};
         for (size_t n = 0; n < N; ++n) {
             dubsar_val_t v = sig->entries[n].val;
             dubsar_directed_t sample;
@@ -1292,10 +1545,22 @@ dubsar_tablet_t* dubsar_tablet_dft(dubsar_tablet_t *sig, int inverse) {
             int64_t turn_num = (int64_t)k * (int64_t)n * sign;
             dubsar_turn_t rot = dubsar_turn_make(turn_num, (int64_t)N);
             dubsar_directed_t rotated = dubsar_directed_rotate(sample, rot);
-            acc = dubsar_directed_add(acc, rotated);
+            dubsar_direction_t rd = rotated.direction.has_turn
+                ? dubsar_direction_from_turn(rotated.direction.turn)
+                : rotated.direction;
+            acc_x = dubsar_rat_add(acc_x, dubsar_rat_mul(rotated.magnitude, rd.dx));
+            acc_y = dubsar_rat_add(acc_y, dubsar_rat_mul(rotated.magnitude, rd.dy));
         }
-        acc.magnitude = dubsar_rat_mul(acc.magnitude, norm);
-        dubsar_tablet_append(out, dubsar_val_directed(acc));
+        dubsar_rat_t mag_sq = dubsar_rat_add(dubsar_rat_square(acc_x), dubsar_rat_square(acc_y));
+        dubsar_rat_t mag;
+        if (mag_sq.num == 0) {
+            mag = (dubsar_rat_t){0, 1};
+        } else if (!dubsar_rat_is_square(mag_sq, &mag)) {
+            mag = dubsar_rat_sqrt_babylonian(mag_sq, 4);
+        }
+        mag = dubsar_rat_mul(mag, norm);
+        dubsar_direction_t dir = dubsar_direction_from_run_rise(acc_x, acc_y);
+        dubsar_tablet_append(out, dubsar_val_directed(dubsar_directed_make(mag, NULL, dir)));
     }
     return out;
 }
@@ -1381,6 +1646,17 @@ void dubsar_init_env(int argc, char **argv) {
     }
 }
 
+static int64_t parse_i64_checked(const char *s, const char **end_out) {
+    errno = 0;
+    char *end = NULL;
+    long long v = strtoll(s, &end, 10);
+    if (errno == ERANGE) {
+        dubsar_overflow_trap("input parsing");
+    }
+    if (end_out) *end_out = end;
+    return (int64_t)v;
+}
+
 static dubsar_rat_t parse_number_str(const char *s) {
     while (*s == ' ') s++;
     int sign = 1;
@@ -1390,20 +1666,25 @@ static dubsar_rat_t parse_number_str(const char *s) {
     // Check for sexagesimal ';'
     const char *semi = strchr(s, ';');
     if (semi) {
-        int64_t whole = atoll(s);
+        int64_t whole = parse_i64_checked(s, NULL);
         dubsar_rat_t res = {whole, 1};
         const char *p = semi + 1;
-        int64_t place_den = 60;
+        uint64_t place_den = 60;
         while (*p) {
             while (*p == ' ' || *p == ',') p++;
             if (!*p) break;
-            int64_t digit = atoll(p);
-            dubsar_rat_t part = dubsar_rat_make(digit, place_den);
+            if (place_den > (uint64_t)INT64_MAX) {
+                dubsar_overflow_trap("input parsing");
+            }
+            int64_t digit = parse_i64_checked(p, NULL);
+            dubsar_rat_t part = dubsar_rat_make(digit, (int64_t)place_den);
             res = dubsar_rat_add(res, part);
-            place_den *= 60;
             while (*p && *p != ',') p++;
+            if (*p == ',' && u64_mul_overflow(place_den, 60ULL, &place_den)) {
+                dubsar_overflow_trap("input parsing");
+            }
         }
-        res.num *= sign;
+        if (sign < 0) res = dubsar_rat_neg(res);
         return dubsar_rat_reduce(res);
     }
 
@@ -1423,23 +1704,35 @@ static dubsar_rat_t parse_number_str(const char *s) {
             }
         }
         buf[idx] = '\0';
-        int64_t num = atoll(buf);
-        int64_t den = 1;
-        for (int64_t i = 0; i < decimals; ++i) den *= 10;
-        dubsar_rat_t res = dubsar_rat_make(num * sign, den);
+        int64_t num = parse_i64_checked(buf, NULL);
+        uint64_t den = 1;
+        for (int64_t i = 0; i < decimals; ++i) {
+            if (u64_mul_overflow(den, 10ULL, &den) || den > (uint64_t)INT64_MAX) {
+                dubsar_overflow_trap("input parsing");
+            }
+        }
+        dubsar_rat_t res = dubsar_rat_make(num, (int64_t)den);
+        if (sign < 0) res = dubsar_rat_neg(res);
         return res;
     }
 
     // Check for fraction '/'
     const char *slash = strchr(s, '/');
     if (slash) {
-        int64_t num = atoll(s);
-        int64_t den = atoll(slash + 1);
-        return dubsar_rat_make(num * sign, den);
+        int64_t num = parse_i64_checked(s, NULL);
+        int64_t den = parse_i64_checked(slash + 1, NULL);
+        dubsar_rat_t res = dubsar_rat_make(num, den);
+        if (sign < 0) res = dubsar_rat_neg(res);
+        return res;
     }
 
-    int64_t num = atoll(s);
-    return (dubsar_rat_t){num * sign, 1};
+    if (sign < 0) {
+        char neg_buf[128];
+        snprintf(neg_buf, sizeof(neg_buf), "-%s", s);
+        return (dubsar_rat_t){parse_i64_checked(neg_buf, NULL), 1};
+    }
+    int64_t num = parse_i64_checked(s, NULL);
+    return (dubsar_rat_t){num, 1};
 }
 
 dubsar_rat_t dubsar_read_input_rat(const char *prompt) {

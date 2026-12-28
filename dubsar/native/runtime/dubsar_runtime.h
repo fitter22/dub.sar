@@ -26,12 +26,17 @@
 extern "C" {
 #endif
 
+#ifndef DUBSAR_HAS_INT128
 #if defined(__SIZEOF_INT128__)
 typedef __int128_t dubsar_int128_t;
 typedef __uint128_t dubsar_uint128_t;
 #define DUBSAR_HAS_INT128 1
 #else
 #define DUBSAR_HAS_INT128 0
+#endif
+#elif DUBSAR_HAS_INT128
+typedef __int128_t dubsar_int128_t;
+typedef __uint128_t dubsar_uint128_t;
 #endif
 
 /* ==============================================================================

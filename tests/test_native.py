@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from dubsar.errors import DubSarMathError
 from dubsar.lexer import Lexer
 from dubsar.native.compiler import NativeCompiler
 from dubsar.parser import Parser
@@ -80,9 +81,12 @@ class TestNativeExecution(unittest.TestCase):
             raise unittest.SkipTest("No host C compiler available.")
         cls.compiler = NativeCompiler()
 
-    def _run_source(self, source: str, input_preset: str = None):
+    def _parse(self, source: str):
         tokens = Lexer(source).tokenize()
-        prog = Parser(tokens).parse()
+        return Parser(tokens).parse()
+
+    def _run_source(self, source: str, input_preset: str = None):
+        prog = self._parse(source)
         code, out_lines, stderr = self.compiler.run(prog, input_preset=input_preset)
         self.assertEqual(code, 0, f"Native run failed with code {code}:\n{stderr}")
         return out_lines
@@ -274,6 +278,138 @@ result
 """
         out = self._run_source(source, input_preset="365.2422")
         self.assertEqual(out, ["128"])
+
+    def test_literal_outside_int64_fails_compile_with_diagnostic(self):
+        for literal in ("9223372036854775808", "-9223372036854775809"):
+            with self.subTest(literal=literal):
+                source = f"""problem:
+    x : {literal}
+result:
+    x
+"""
+                prog = self._parse(source)
+                with self.assertRaises(DubSarMathError) as raised:
+                    self.compiler.generate_c(prog)
+                self.assertIn("64-bit", raised.exception.message)
+                self.assertIsNotNone(raised.exception.line)
+
+    def test_int64_min_literal_and_boundary_exact_ops(self):
+        source = """problem:
+    min_val : -9223372036854775808
+    two_pow_62 : 2 ** 62
+    a : 9000000000000000001 / 6
+    b : 9000000000000000001 / 10
+    diff : a - b
+    big_cmp : a > b
+    small_reg : 1152921504606846975 / 1152921504606846976
+result:
+    min_val
+    two_pow_62
+    diff
+    big_cmp
+    small_reg
+"""
+        out = self._run_source(source)
+        self.assertEqual(out[0], "-9223372036854775808")
+        self.assertEqual(out[1], "4611686018427387904")
+        self.assertEqual(out[2], "600000000000000000;4")
+        self.assertEqual(out[3], "1")
+        self.assertEqual(out[4], "0;59,59,59,59,59,59,59,59,59,59")
+
+    def test_overflow_traps_with_diagnostic(self):
+        cases = {
+            "add": "9223372036854775807 + 1",
+            "sub": "-9223372036854775808 - 1",
+            "mul": "9223372036854775807 * 2",
+            "div": "9223372036854775807 / (1 / 2)",
+            "pow": "2 ** 63",
+            "neg_min": "-(-9223372036854775808)",
+            "abs_min": "abs(-9223372036854775808)",
+        }
+        for name, expr in cases.items():
+            with self.subTest(op=name):
+                source = f"""problem:
+    x : {expr}
+result:
+    x
+"""
+                prog = self._parse(source)
+                code, out_lines, stderr = self.compiler.run(prog)
+                self.assertNotEqual(code, 0, f"{name} should trap on overflow, got output {out_lines}")
+                self.assertEqual(out_lines, [], f"{name} printed a value before trapping: {out_lines}")
+                self.assertIn("overflow", stderr.lower())
+
+    def test_non_int128_fallback_exact_and_overflow_trap(self):
+        driver_c = r"""
+#include "dubsar_runtime.h"
+#include <assert.h>
+int main(int argc, char **argv) {
+    int mode = argc > 1 ? atoi(argv[1]) : 0;
+    if (mode == 0) {
+        dubsar_rat_t a = dubsar_rat_make(9000000000000000001LL, 6LL);
+        dubsar_rat_t b = dubsar_rat_make(9000000000000000001LL, 10LL);
+        dubsar_rat_t d = dubsar_rat_sub(a, b);
+        assert(d.num == 9000000000000000001LL && d.den == 15LL);
+        assert(dubsar_rat_gt(a, b));
+        assert(dubsar_rat_lt(b, a));
+        dubsar_rat_t p = dubsar_rat_pow(dubsar_rat_make(2, 1), 62);
+        assert(p.num == 4611686018427387904LL && p.den == 1);
+        dubsar_rat_t c = dubsar_rat_mul(
+            dubsar_rat_make(9223372036854775806LL, 3LL),
+            dubsar_rat_make(3LL, 9223372036854775806LL));
+        assert(c.num == 1 && c.den == 1);
+        dubsar_rat_t nr = dubsar_rat_make(9223372036854775806LL, 9223372036854775807LL);
+        assert(dubsar_rat_nearest(nr) == 1);
+        return 0;
+    }
+    if (mode == 1) {
+        dubsar_rat_t x = dubsar_rat_add(dubsar_rat_make(INT64_MAX, 1), dubsar_rat_make(1, 1));
+        printf("%lld/%lld\n", (long long)x.num, (long long)x.den);
+        return 0;
+    }
+    if (mode == 2) {
+        dubsar_rat_t x = dubsar_rat_mul(dubsar_rat_make(INT64_MAX, 1), dubsar_rat_make(2, 1));
+        printf("%lld/%lld\n", (long long)x.num, (long long)x.den);
+        return 0;
+    }
+    if (mode == 3) {
+        dubsar_rat_t x = dubsar_rat_add(
+            dubsar_rat_make(1, 1000000000000LL),
+            dubsar_rat_make(1, 1000000000001LL));
+        printf("%lld/%lld\n", (long long)x.num, (long long)x.den);
+        return 0;
+    }
+    return 99;
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="dubsar_no128_") as tmpdir:
+            driver_path = Path(tmpdir) / "driver.c"
+            bin_path = Path(tmpdir) / "driver"
+            driver_path.write_text(driver_c, encoding="utf-8")
+            compiled = subprocess.run(
+                [
+                    self.compiler.cc,
+                    "-O2",
+                    "-DDUBSAR_HAS_INT128=0",
+                    f"-I{self.compiler.runtime_dir}",
+                    str(self.compiler.runtime_c),
+                    str(driver_path),
+                    "-lm",
+                    "-o",
+                    str(bin_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+
+            ok_run = subprocess.run([str(bin_path), "0"], capture_output=True, text=True)
+            self.assertEqual(ok_run.returncode, 0, ok_run.stderr)
+
+            for mode in ("1", "2", "3"):
+                trap_run = subprocess.run([str(bin_path), mode], capture_output=True, text=True)
+                self.assertNotEqual(trap_run.returncode, 0, f"mode {mode} should trap")
+                self.assertIn("overflow", trap_run.stderr.lower())
 
 
 class TestNativeCLI(unittest.TestCase):

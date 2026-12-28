@@ -174,33 +174,24 @@ When compiling with modern 64-bit compilers (`clang` or `gcc`), `__SIZEOF_INT128
 
 ```c
 dubsar_rat_t dubsar_rat_add(dubsar_rat_t a, dubsar_rat_t b) {
+    a = dubsar_rat_reduce(a);
+    b = dubsar_rat_reduce(b);
 #if DUBSAR_HAS_INT128
-    dubsar_int128_t num = (dubsar_int128_t)a.num * b.den + (dubsar_int128_t)b.num * a.den;
-    dubsar_int128_t den = (dubsar_int128_t)a.den * b.den;
-    if (den == 0) return (dubsar_rat_t){0, 1};
-    if (num == 0) return (dubsar_rat_t){0, 1};
-    dubsar_int128_t g = dubsar_gcd_128(num, den);
-    num /= g;
-    den /= g;
-    if (den < 0) { num = -num; den = -den; }
-    return (dubsar_rat_t){(int64_t)num, (int64_t)den};
+    uint64_t g = dubsar_gcd_u64((uint64_t)a.den, (uint64_t)b.den);
+    dubsar_int128_t d1 = (dubsar_int128_t)((uint64_t)b.den / g);
+    dubsar_int128_t d2 = (dubsar_int128_t)((uint64_t)a.den / g);
+    dubsar_int128_t num = (dubsar_int128_t)a.num * d1 + (dubsar_int128_t)b.num * d2;
+    dubsar_int128_t den = (dubsar_int128_t)a.den * d1;
+    return dubsar_rat_pack(num, den, "addition");
 #else
-    /* Fallback using greatest common divisor reduction */
-    int64_t g = dubsar_gcd(a.den, b.den);
-    int64_t d1 = b.den / g;
-    int64_t d2 = a.den / g;
-    int64_t num = a.num * d1 + b.num * d2;
-    int64_t g2 = dubsar_gcd(num, g);
-    num /= g2;
-    int64_t den = d2 * (b.den / g2);
-    return (dubsar_rat_t){num, den};
+    return dubsar_rat_add_signed(a, b, 0, "addition");
 #endif
 }
 ```
 
-This 128-bit accumulator design substantially mitigates intermediate arithmetic overflow during intermediate calculations ($a \cdot d \pm b \cdot c$ and $b \cdot d$) before reducing by the greatest common divisor.
+This 128-bit accumulator design prevents intermediate arithmetic overflow during cross-multiplication ($a \cdot d' \pm b \cdot c'$ and $b \cdot d'$) before reducing by the greatest common divisor.
 
-**Storage Bounds and Overflow Considerations**: After GCD reduction, the 128-bit numerator and denominator are cast back to bounded 64-bit storage `(int64_t)num` and `(int64_t)den`. The native runtime does not provide unbounded arbitrary-precision arithmetic; if the final reduced rational value exceeds 64-bit signed limits (`[-9223372036854775808, 9223372036854775807]`), numeric overflow will occur. On platforms lacking 128-bit compiler support, the runtime falls back to factorized 64-bit GCD arithmetic.
+**Storage Bounds and Overflow Trapping**: After GCD reduction, `dubsar_rat_pack()` verifies that the reduced numerator and denominator fit within bounded 64-bit signed storage (`[-9223372036854775808, 9223372036854775807]`). The native runtime does not halve, clamp, or wrap overflowing values; it prints an overflow diagnostic to `stderr` and exits non-zero. On platforms lacking 128-bit compiler support, the runtime uses exact 128-bit split/checked 64-bit helpers and enforces the same overflow trap. Literal values outside signed 64-bit bounds are rejected at compile time with `DubSarMathError`.
 
 #### Babylonian Square Root
 
@@ -345,7 +336,7 @@ Both algorithms return newly allocated working tablets containing transformed co
 | **Host Toolchain Required** | Python 3.9+ | Python 3.9+ | None (emits `.wat`) / `wat2wasm` | `clang` or `gcc` |
 | **Primary Use Case** | Reference semantics, specification verification | Development, rapid iteration, CLI execution | Web deployment, sandboxed browser execution | High-throughput CLI utilities, batch numerical jobs |
 | **Compilation Latency** | None (instant evaluation) | Microseconds (in-memory bytecode compile) | Milliseconds | ~100–300 ms (host C compiler invocation) |
-| **Arithmetic Precision** | Exact arbitrary-precision Python rationals | Exact arbitrary-precision Python rationals | Bounded 64-bit integer rational runtime | Bounded 64-bit rationals with 128-bit wider intermediate accumulation |
+| **Arithmetic Precision** | Exact arbitrary-precision Python rationals | Exact arbitrary-precision Python rationals | Bounded 64-bit integer rationals with 128-bit intermediates; traps on overflow | Bounded 64-bit integer rationals with 128-bit intermediates; traps on overflow |
 | **Memory Footprint** | Moderate (Python object overhead) | Low (compact bytecode arrays) | Minimal (linear WebAssembly memory) | Lowest (bare-metal native binary) |
 | **SQLite Archive Persistence** | Supported (`--archive`) | Supported (`--archive`) | Not applicable (in-memory execution) | In-memory execution (archive ignored) |
 | **Output Presentation** | Configurable (`--format`) | Configurable (`--format`) | Canonical numeric output | Canonical numeric output |

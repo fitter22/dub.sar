@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Dict, List, Optional, Set
 
 from dubsar.ast import Program
+from dubsar.errors import DubSarMathError
 from dubsar.semantic_ir import (
     AppendTabletEntryVerb,
     ApplyMathVerb,
@@ -41,6 +42,16 @@ from dubsar.semantic_ir import (
     VerbExpr,
     ast_to_semantic_ir,
 )
+
+INT64_MIN = -(1 << 63)
+INT64_MAX = (1 << 63) - 1
+
+
+def _format_c_i64(value: int) -> str:
+    """Format an exact signed 64-bit integer as a C99 constant expression."""
+    if value == INT64_MIN:
+        return "INT64_MIN"
+    return f"{value}LL"
 
 
 def _mangle_name(name: str) -> str:
@@ -495,10 +506,17 @@ class NativeCodeGen:
         if isinstance(expr, TakeLiteral):
             n = expr.value.numerator
             d = expr.value.denominator
+            if n < INT64_MIN or n > INT64_MAX or d < 1 or d > INT64_MAX:
+                raise DubSarMathError(
+                    f"Rational literal {expr.value} exceeds native 64-bit signed integer bounds",
+                    line=getattr(expr, "line", None),
+                    col=getattr(expr, "col", None),
+                )
+            c_rat = f"dubsar_rat_make({_format_c_i64(n)}, {_format_c_i64(d)})"
             if expr.unit:
                 u_esc = _escape_c_string(expr.unit)
-                return f"dubsar_val_quant(dubsar_rat_make({n}LL, {d}LL), \"{u_esc}\")"
-            return f"dubsar_val_rat(dubsar_rat_make({n}LL, {d}LL))"
+                return f'dubsar_val_quant({c_rat}, "{u_esc}")'
+            return f"dubsar_val_rat({c_rat})"
 
         elif isinstance(expr, TakeText):
             t_esc = _escape_c_string(expr.value)

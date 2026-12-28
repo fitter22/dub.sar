@@ -178,7 +178,7 @@ $$\frac{a}{b} \pm \frac{c}{d} = \frac{a \cdot d \pm b \cdot c}{b \cdot d}, \quad
 
 This wider intermediate accumulation substantially reduces the likelihood of intermediate overflow during additions, subtractions, and multiplications prior to reduction by the greatest common divisor (GCD).
 
-However, after GCD reduction, the reduced numerator and denominator are cast back into bounded 64-bit integer storage (`int64_t`). The native runtime does not provide unbounded arbitrary-precision arithmetic; if the final reduced rational value exceeds 64-bit signed limits, numeric overflow will occur. On platforms lacking 128-bit compiler support, the runtime falls back to factorized 64-bit GCD arithmetic.
+However, after GCD reduction, the reduced numerator and denominator must fit in bounded 64-bit signed integer storage (`int64_t`). The native runtime does not approximate, halve, clamp, or wrap overflowing results: it prints an overflow diagnostic to `stderr` and exits with a non-zero status. Rational literals outside 64-bit signed bounds are rejected at compile time with `DubSarMathError`. On platforms lacking 128-bit compiler support, the runtime uses exact 128-bit split/checked 64-bit helpers with the same overflow trap.
 
 ---
 

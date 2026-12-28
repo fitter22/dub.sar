@@ -1,7 +1,9 @@
 """Tests for the dubsar Command Line Interface."""
 
+import io
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 
 from dubsar.cli import main
@@ -42,6 +44,22 @@ RESULT
     def test_cli_compile_wasm(self):
         code = main(["compile", str(self.dub_file), "--target=wasm"])
         self.assertEqual(code, 0)
+
+    def test_cli_wasm_compile_error_writes_no_output_file(self):
+        unsupported_file = Path(self.temp_dir.name) / "unsupported.dub"
+        output_file = Path(self.temp_dir.name) / "unsupported.wat"
+        unsupported_file.write_text(
+            "PROBLEM\n    value : 10 % 3\nRESULT\n    output value\n",
+            encoding="utf-8",
+        )
+
+        diagnostic = io.StringIO()
+        with redirect_stderr(diagnostic):
+            code = main(["compile", str(unsupported_file), "--target=wat", "-o", str(output_file)])
+
+        self.assertEqual(code, 1)
+        self.assertFalse(output_file.exists())
+        self.assertIn("DubSarWasmCompileError", diagnostic.getvalue())
 
     def test_cli_compile_json(self):
         code = main(["compile", str(self.dub_file), "--target=json"])

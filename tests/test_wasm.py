@@ -1,10 +1,20 @@
 """Tests for WebAssembly backend and Tablet Renderer."""
 
+import json
+import shutil
+import subprocess
+import tempfile
 import unittest
+from fractions import Fraction
+from pathlib import Path
 
+from dubsar.errors import DubSarWasmCompileError
+from dubsar.interpreter import Interpreter
 from dubsar.lexer import Lexer
+from dubsar.numbers import parse_number
 from dubsar.parser import Parser
 from dubsar.renderer import render_svg, render_terminal_tablet
+from dubsar.semantic import SemanticAnalyzer
 from dubsar.wasm import compile_to_wat
 
 
@@ -51,6 +61,158 @@ RESULT
         self.assertIn("(call $rat_cmp)", wat)
         self.assertIn("(if", wat)
         self.assertIn("(call $sum_range)", wat)
+
+    def test_unsupported_features_fail_with_wasm_diagnostic(self):
+        unsupported_sources = {
+            "remainder": """problem
+    value : 10 % 3
+result
+    output value
+""",
+            "power": """problem
+    value : 2 ** 3
+result
+    output value
+""",
+            "dimensioned quantity": """problem
+    value : 3 meter
+result
+    output value
+""",
+            "empty sentinel": """problem
+    value : empty
+result
+    output 0
+""",
+            "retention": """problem
+    value : 1
+    retain value when value < 2
+result
+    output value
+""",
+            "working tablet": """problem
+    working tab
+result
+    output 0
+""",
+            "archive consultation": """problem
+    consult tablet reciprocals
+result
+    output 0
+""",
+            "input": """problem
+    value := ask("value")
+result
+    output value
+""",
+            "is predicate": """problem
+    value : 1
+    if value is empty:
+        output value
+result
+    output 0
+""",
+            "geometry": """problem
+    triangle := 3 4 right-triangle
+result
+    output 0
+""",
+        }
+        for feature, source in unsupported_sources.items():
+            with self.subTest(feature=feature):
+                program = Parser(Lexer(source).tokenize()).parse()
+                with self.assertRaises(DubSarWasmCompileError) as raised:
+                    compile_to_wat(program)
+                self.assertIsNotNone(raised.exception.line)
+                self.assertIn("WebAssembly", raised.exception.message)
+
+    @unittest.skipUnless(shutil.which("wat2wasm") and shutil.which("node"), "requires wabt and Node.js")
+    def test_supported_wat_assembles_and_matches_interpreter(self):
+        source = """problem
+    a : 10
+    b : 20
+    sum := a + b
+    original, doubled := pair(a)
+    postfix_sum := a b add
+    negated := -a
+    floor_value := floor(3;30)
+    ceil_value := ceil(3;30)
+    nearest_value := nearest(3;30)
+    absolute_value := abs(-a)
+    root_value := square-root(25)
+    total : 0
+    repeat i 1 to 3:
+        total := total + i
+    if total == 6:
+        output "loop"
+        output total
+procedure pair(n):
+    return n, n + n
+result
+    output sum
+    output postfix_sum
+    output original
+    output doubled
+    output negated
+    output floor_value
+    output ceil_value
+    output nearest_value
+    output absolute_value
+    output root_value
+"""
+        program = Parser(Lexer(source).tokenize()).parse()
+        SemanticAnalyzer().analyze(program)
+        expected = Interpreter(output_fn=lambda _: None).run(program)
+        wat = compile_to_wat(program)
+
+        node_script = r"""
+const fs = require('node:fs');
+const output = [];
+let instance;
+const decoder = new TextDecoder();
+const imports = { env: {
+  dubsar_print_str: (ptr, len) => output.push({ kind: 'text', value:
+    decoder.decode(new Uint8Array(instance.exports.memory.buffer, ptr, len)) }),
+  dubsar_print_int: value => output.push({ kind: 'rational', num: String(value), den: '1' }),
+  dubsar_print_rat: (num, den) => output.push({ kind: 'rational', num: String(num), den: String(den) }),
+  dubsar_input_rat: () => [0n, 1n],
+} };
+(async () => {
+  const loaded = await WebAssembly.instantiate(fs.readFileSync(process.argv[1]), imports);
+  instance = loaded.instance;
+  instance.exports.run();
+  process.stdout.write(JSON.stringify(output));
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        with tempfile.TemporaryDirectory(prefix="dubsar_wat_exec_") as tmpdir:
+            wat_path = Path(tmpdir) / "test.wat"
+            wasm_path = Path(tmpdir) / "test.wasm"
+            wat_path.write_text(wat, encoding="utf-8")
+            assembled = subprocess.run(
+                [shutil.which("wat2wasm"), str(wat_path), "-o", str(wasm_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(assembled.returncode, 0, assembled.stderr)
+
+            executed = subprocess.run(
+                [shutil.which("node"), "-e", node_script, str(wasm_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(executed.returncode, 0, executed.stderr)
+
+        actual = json.loads(executed.stdout)
+        self.assertEqual(len(actual), len(expected))
+        for wasm_value, interpreter_value in zip(actual, expected):
+            if wasm_value["kind"] == "text":
+                self.assertEqual(wasm_value["value"], interpreter_value)
+            else:
+                expected_number = parse_number(interpreter_value)
+                self.assertEqual(
+                    Fraction(int(wasm_value["num"]), int(wasm_value["den"])),
+                    Fraction(expected_number.numerator, expected_number.denominator),
+                )
 
     def test_svg_rendering(self):
         svg = render_svg(self.source, title="TEST TABLET")

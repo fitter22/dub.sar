@@ -339,7 +339,7 @@ Both algorithms return newly allocated working tablets containing transformed co
 
 | Feature / Dimension | AST Interpreter (`ast`) | Stack Bytecode VM (`vm`) | WebAssembly (`wasm`) | Native Compiler (`native`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Status in DUB.SAR 1.0** | **Complete** | **Complete** *(Default)* | **Complete** | **Complete** |
+| **Status in DUB.SAR 1.0** | **Complete** | **Complete** *(Default)* | **Supported subset** *(rejects unsupported forms)* | **Complete** |
 | **Execution Model** | Recursive AST tree-walker | Stack-based bytecode interpreter | Ahead-of-time text/binary WASM | Ahead-of-time machine binary (Mach-O / ELF) |
 | **Execution Overhead** | Interpreted AST traversal; highest dispatch and dynamic allocation overhead | Linear instruction loop over operand stack; low dispatch overhead | Direct execution inside host WASM runtime / browser engine | Zero interpreter overhead; direct machine execution optimized by LLVM / GCC |
 | **Host Toolchain Required** | Python 3.9+ | Python 3.9+ | None (emits `.wat`) / `wat2wasm` | `clang` or `gcc` |
@@ -352,4 +352,3 @@ Both algorithms return newly allocated working tablets containing transformed co
 | **External Dependencies** | None (pure Python standard library) | None (pure Python standard library) | None | Standard C99 compiler and C math library (`libm`) |
 
 *Note*: Execution characteristics are qualitative. Actual throughput and memory efficiency depend on tablet complexity, loop count, host hardware, and compiler optimization flags (`-O0` through `-Oz`).
-

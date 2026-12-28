@@ -244,22 +244,22 @@ result
                 self.assertEqual(ret, 0, f"Native execution failed for {name}:\n{stderr}")
                 self.assertEqual(stdout, expected, f"Native output mismatch for {name}")
 
-    def test_tutorial_examples_wasm_structure_and_assembly(self) -> None:
-        """Verifies that representative tutorial examples compile to structurally sound WebAssembly Text (.wat),
+    def test_supported_examples_wasm_structure_and_assembly(self) -> None:
+        """Verifies supported programs compile to structurally sound WebAssembly Text (.wat),
 
         validating S-expression balancing and assembling with wat2wasm when available.
         """
         test_cases = [
             """
 problem
-    width : 3 meter
-    height : 4 meter
+    width : 3
+    height : 4
     w_sq : width width multiply
     h_sq : height height multiply
     hyp_sq : w_sq h_sq add
     hyp : hyp_sq square-root
 result
-    hyp
+    output hyp
 """,
             """
 problem
@@ -267,16 +267,17 @@ problem
     consider i from 1 through 10:
         total : total + i
 result
-    total
+    output total
 """,
             """
 problem
-    best : empty
-    consider x from 1 through 10:
-        sq : x * x
-        retain x when sq <= 50
+    value : 0
+    if 3 < 4:
+        value := 10
+    else:
+        value := 20
 result
-    best
+    output value
 """,
         ]
 

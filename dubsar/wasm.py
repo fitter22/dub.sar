@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import Dict, List, Optional, Set
 
 from dubsar.ast import Program
+from dubsar.errors import DubSarWasmCompileError
 from dubsar.semantic_ir import (
     ApplyMathVerb,
     AssignVerb,
@@ -65,6 +66,7 @@ class WasmCompiler:
             sem_prog = program
 
         self.procedures = {p.name: p for p in sem_prog.procedures}
+        self._validate_program(sem_prog)
 
         # Collect string literals into linear memory
         self._collect_strings(sem_prog)
@@ -100,6 +102,216 @@ class WasmCompiler:
 
         lines.append(")")
         return "\n".join(lines)
+
+    def _unsupported(self, node: object, message: Optional[str] = None) -> None:
+        if message is None:
+            message = f"{type(node).__name__} is not supported by the WebAssembly target"
+        raise DubSarWasmCompileError(
+            message,
+            line=getattr(node, "line", None),
+            col=getattr(node, "col", None),
+        )
+
+    def _require_shape(self, expr: VerbExpr, shape: List[str], context: str) -> List[str]:
+        actual = self._validate_expr(expr)
+        if actual != shape:
+            self._unsupported(
+                expr,
+                f"{context} requires {', '.join(shape)} value(s); got {', '.join(actual) or 'no values'}",
+            )
+        return actual
+
+    def _validate_program(self, sem_prog: SemanticProgram) -> None:
+        for proc in sem_prog.procedures:
+            returns = list(self._iter_returns(proc.body))
+            if not returns:
+                self._unsupported(proc, f"Procedure '{proc.name}' must return a value for the WebAssembly target")
+            direct_return_ids = {id(verb) for verb in proc.body if isinstance(verb, ConcludeVerb)}
+            if any(id(ret) not in direct_return_ids for ret in returns):
+                self._unsupported(
+                    proc,
+                    f"Procedure '{proc.name}' must return from its top-level body for the WebAssembly target",
+                )
+            return_arity = len(returns[0].values)
+            if return_arity == 0:
+                self._unsupported(proc, f"Procedure '{proc.name}' must return at least one value")
+            for ret in returns:
+                if len(ret.values) != return_arity:
+                    self._unsupported(ret, f"Procedure '{proc.name}' has inconsistent return arity")
+            for verb in proc.body:
+                self._validate_verb(verb, return_arity=return_arity)
+
+        for verb in sem_prog.problem_verbs + sem_prog.result_verbs:
+            self._validate_verb(verb)
+
+    def _iter_returns(self, verbs: List[SemanticVerb]):
+        for verb in verbs:
+            if isinstance(verb, ConcludeVerb):
+                yield verb
+            elif isinstance(verb, DetermineVerb):
+                yield from self._iter_returns(verb.body)
+                if verb.alternative:
+                    yield from self._iter_returns(verb.alternative)
+            elif isinstance(verb, RepeatVerb):
+                yield from self._iter_returns(verb.body)
+
+    def _validate_verb(self, verb: SemanticVerb, return_arity: Optional[int] = None) -> None:
+        if isinstance(verb, EstablishVerb):
+            if verb.unit:
+                self._unsupported(verb, "The WebAssembly target does not support dimensioned quantities")
+            self._require_shape(verb.value, ["number"], "A declaration")
+
+        elif isinstance(verb, AssignVerb):
+            expected = ["number"] * len(verb.targets)
+            self._require_shape(verb.value, expected, "An assignment")
+
+        elif isinstance(verb, DetermineVerb):
+            self._require_shape(verb.condition, ["boolean"], "A conditional")
+            for nested in verb.body:
+                self._validate_verb(nested, return_arity=return_arity)
+            if verb.alternative:
+                for nested in verb.alternative:
+                    self._validate_verb(nested, return_arity=return_arity)
+
+        elif isinstance(verb, RepeatVerb):
+            if verb.start is not None:
+                self._require_shape(verb.start, ["number"], "A repetition start")
+            self._require_shape(verb.end, ["number"], "A repetition bound")
+            for nested in verb.body:
+                self._validate_verb(nested, return_arity=return_arity)
+
+        elif isinstance(verb, ConcludeVerb):
+            values: List[str] = []
+            for value in verb.values:
+                values.extend(self._validate_expr(value))
+            if any(value != "number" for value in values):
+                self._unsupported(verb, "WebAssembly procedures can only return numeric values")
+            if return_arity is not None and len(values) != return_arity:
+                self._unsupported(verb, f"WebAssembly procedure return requires {return_arity} numeric value(s)")
+
+        elif isinstance(verb, InscribeVerb):
+            shape = self._validate_expr(verb.value)
+            if shape not in (["number"], ["text"]):
+                self._unsupported(verb, "WebAssembly output supports one numeric value or a text literal")
+
+        elif isinstance(verb, DiscardVerb):
+            shape = self._validate_expr(verb.expr)
+            if len(shape) != 1:
+                self._unsupported(verb, "WebAssembly can only discard a single value")
+
+        else:
+            self._unsupported(verb)
+
+    def _validate_expr(self, expr: VerbExpr) -> List[str]:
+        if isinstance(expr, TakeLiteral):
+            if expr.unit:
+                self._unsupported(expr, "The WebAssembly target does not support dimensioned quantities")
+            return ["number"]
+
+        if isinstance(expr, TakeText):
+            return ["text"]
+
+        if isinstance(expr, TakeQuantity):
+            return ["number"]
+
+        if isinstance(expr, ReceiveInput):
+            self._unsupported(expr, "The WebAssembly target does not support input expressions yet")
+
+        if isinstance(expr, TuplePack):
+            values: List[str] = []
+            for element in expr.elements:
+                shape = self._validate_expr(element)
+                if shape != ["number"]:
+                    self._unsupported(element, "WebAssembly tuples can only contain numeric values")
+                values.extend(shape)
+            return values
+
+        if isinstance(expr, ApplyMathVerb):
+            if expr.verb in ("ADD", "SUBTRACT", "MULTIPLY", "DIVIDE"):
+                if len(expr.operands) != 2:
+                    self._unsupported(expr, f"WebAssembly {expr.verb.lower()} requires two operands")
+                for operand in expr.operands:
+                    self._require_shape(operand, ["number"], f"WebAssembly {expr.verb.lower()}")
+                return ["number"]
+
+            if expr.verb in ("MODULO", "POWER"):
+                op_name = "remainder" if expr.verb == "MODULO" else "power"
+                self._unsupported(expr, f"WebAssembly does not support {op_name} expressions")
+
+            if expr.verb in ("FLOOR", "CEIL", "NEAREST", "ABS", "NEGATE"):
+                if len(expr.operands) != 1:
+                    self._unsupported(expr, f"WebAssembly {expr.verb.lower()} requires one operand")
+                self._require_shape(expr.operands[0], ["number"], f"WebAssembly {expr.verb.lower()}")
+                return ["number"]
+
+            if expr.verb == "COMPARE":
+                if len(expr.operands) != 2:
+                    self._unsupported(expr, "WebAssembly comparisons require two operands")
+                if expr.relation not in ("==", "!=", "<", "<=", ">", ">="):
+                    self._unsupported(expr, f"WebAssembly does not support comparison {expr.relation!r}")
+                for operand in expr.operands:
+                    self._require_shape(operand, ["number"], "A WebAssembly comparison")
+                return ["boolean"]
+
+            if expr.verb == "INVOKE":
+                callee = expr.callee or ""
+                builtin_names = {
+                    "floor", "ceil", "nearest", "abs", "square-root", "square_root", "sqrt"
+                }
+                if callee in builtin_names:
+                    if len(expr.operands) != 1:
+                        self._unsupported(expr, f"WebAssembly builtin '{callee}' requires one operand")
+                    self._require_shape(expr.operands[0], ["number"], f"WebAssembly builtin '{callee}'")
+                    return ["number"]
+
+                procedure = self.procedures.get(callee)
+                if procedure is None:
+                    self._unsupported(expr, f"WebAssembly does not support builtin or procedure '{callee}'")
+                if len(expr.operands) != len(procedure.parameters):
+                    self._unsupported(expr, f"Procedure '{callee}' expects {len(procedure.parameters)} argument(s)")
+                for operand in expr.operands:
+                    self._require_shape(operand, ["number"], f"An argument to procedure '{callee}'")
+                return ["number"] * self._determine_return_arity(procedure)
+
+            self._unsupported(expr, f"WebAssembly does not support math verb '{expr.verb}'")
+
+        if isinstance(expr, PostfixCalc):
+            stack: List[str] = []
+            binary_ops = {
+                "add", "zi", "𒍣", "+",
+                "subtract", "sub", "ta", "𒋫", "-",
+                "multiply", "mul", "sha", "ša", "𒊭", "*",
+                "divide", "div", "ni", "𒉌", "/",
+            }
+            unary_ops = {
+                "floor", "gur", "𒄥", "гур",
+                "ceil", "nim", "𒉏",
+                "nearest", "round", "ri", "𒊑",
+                "absolute", "abs", "te", "𒋼",
+                "square-root", "square_root", "sqrt", "𒁀𒋛",
+            }
+            for step in expr.steps:
+                if isinstance(step, VerbExpr):
+                    self._require_shape(step, ["number"], "A WebAssembly postfix operand")
+                    stack.append("number")
+                elif isinstance(step, str):
+                    op = step.lower()
+                    if op in binary_ops:
+                        if len(stack) < 2 or stack[-2:] != ["number", "number"]:
+                            self._unsupported(expr, f"Postfix operation '{op}' has too few numeric operands")
+                        stack[-2:] = ["number"]
+                    elif op in unary_ops:
+                        if not stack or stack[-1] != "number":
+                            self._unsupported(expr, f"Postfix operation '{op}' has no numeric operand")
+                    else:
+                        self._unsupported(expr, f"WebAssembly does not support postfix operation '{op}'")
+                else:
+                    self._unsupported(expr, "WebAssembly does not support this postfix operand")
+            if stack != ["number"]:
+                self._unsupported(expr, "A WebAssembly postfix expression must leave exactly one numeric value")
+            return stack
+
+        self._unsupported(expr)
 
     def _runtime_helpers(self) -> List[str]:
         return [
@@ -406,33 +618,10 @@ class WasmCompiler:
             lines.append(f"{pad})")
 
         elif isinstance(verb, MakeDetermination):
-            lines.append(f"{pad};; Make Determination {verb.name}")
-            self.all_determinations[verb.name] = list(verb.fields)
-            for f in verb.fields:
-                m_field = self._mangle_name(f)
-                m_rec = self._mangle_name(verb.name)
-                lines.append(f"{pad}(local.get ${m_field}_num) (local.set ${m_rec}_{m_field}_num)")
-                lines.append(f"{pad}(local.get ${m_field}_den) (local.set ${m_rec}_{m_field}_den)")
+            self._unsupported(verb)
 
         elif isinstance(verb, RetainVerb):
-            lines.append(f"{pad};; Retain {verb.candidate} into {verb.target}")
-            cand_fields = self.all_determinations.get(verb.candidate)
-            self._compile_condition_wat(verb.condition, lines, indent)
-            m_cand = self._mangle_name(verb.candidate)
-            m_target = self._mangle_name(verb.target)
-            lines.append(f"{pad}(if")
-            lines.append(f"{pad}  (then")
-            if cand_fields:
-                self.all_determinations[verb.target] = list(cand_fields)
-                for f in cand_fields:
-                    m_f = self._mangle_name(f)
-                    lines.append(f"{pad}    (local.get ${m_cand}_{m_f}_num) (local.set ${m_target}_{m_f}_num)")
-                    lines.append(f"{pad}    (local.get ${m_cand}_{m_f}_den) (local.set ${m_target}_{m_f}_den)")
-            else:
-                lines.append(f"{pad}    (local.get ${m_cand}_num) (local.set ${m_target}_num)")
-                lines.append(f"{pad}    (local.get ${m_cand}_den) (local.set ${m_target}_den)")
-            lines.append(f"{pad}  )")
-            lines.append(f"{pad})")
+            self._unsupported(verb)
 
         elif isinstance(verb, ConcludeVerb):
             lines.append(f"{pad};; Conclude")
@@ -454,6 +643,9 @@ class WasmCompiler:
             self._compile_verb_expr_wat(verb.expr, lines, indent)
             lines.append(f"{pad}(drop) (drop)")
 
+        else:
+            self._unsupported(verb)
+
     def _compile_condition_wat(self, expr: VerbExpr, lines: List[str], indent: int) -> None:
         pad = " " * indent
         if isinstance(expr, ApplyMathVerb) and expr.verb == "COMPARE":
@@ -474,24 +666,17 @@ class WasmCompiler:
             self._compile_verb_expr_wat(expr.operands[0], lines, indent)
             self._compile_verb_expr_wat(expr.operands[1], lines, indent)
             lines.append(f"{pad}(call $rat_cmp)")
-        elif isinstance(expr, ApplyMathVerb) and expr.verb == "IS":
-            lines.append(f"{pad}(i32.const 1)")
         else:
-            self._compile_verb_expr_wat(expr, lines, indent)
-            lines.append(f"{pad}(drop)")
-            lines.append(f"{pad}(i64.ne (i64.const 0))")
+            self._unsupported(expr, "The WebAssembly target only supports comparisons as conditions")
 
     def _compile_verb_expr_wat(self, expr: VerbExpr, lines: List[str], indent: int) -> None:
         pad = " " * indent
 
         if isinstance(expr, TakeEmpty):
-            lines.append(f"{pad}(i64.const 0) (i64.const 0)")
+            self._unsupported(expr)
 
         elif isinstance(expr, FieldLookup):
-            rec_name = expr.record.name if isinstance(expr.record, TakeQuantity) else str(expr.record)
-            m_rec = self._mangle_name(rec_name)
-            m_field = self._mangle_name(expr.field)
-            lines.append(f"{pad}(local.get ${m_rec}_{m_field}_num) (local.get ${m_rec}_{m_field}_den)")
+            self._unsupported(expr)
 
         elif isinstance(expr, PostfixCalc):
             for step in expr.steps:
@@ -515,8 +700,12 @@ class WasmCompiler:
                         lines.append(f"{pad}(call $rat_mul)")
                     elif op in ("divide", "div", "ni", "𒉌", "/"):
                         lines.append(f"{pad}(call $rat_div)")
+                    else:
+                        self._unsupported(expr, f"WebAssembly does not support postfix operation '{op}'")
                 elif isinstance(step, VerbExpr):
                     self._compile_verb_expr_wat(step, lines, indent)
+                else:
+                    self._unsupported(expr, "WebAssembly does not support this postfix operand")
 
         elif isinstance(expr, TakeLiteral):
             lines.append(f"{pad}(i64.const {expr.value.numerator}) (i64.const {expr.value.denominator})")
@@ -531,9 +720,7 @@ class WasmCompiler:
             lines.append(f"{pad}(local.get ${m_name}_num) (local.get ${m_name}_den)")
 
         elif isinstance(expr, ReceiveInput):
-            offset = self.string_table.get(expr.prompt, 0)
-            length = len(expr.prompt.encode("utf-8"))
-            lines.append(f"{pad}(i32.const {offset}) (i32.const {length}) (call $input_rat)")
+            self._unsupported(expr, "The WebAssembly target does not support input expressions yet")
 
         elif isinstance(expr, ApplyMathVerb):
             if expr.verb == "ADD":
@@ -568,19 +755,16 @@ class WasmCompiler:
                 elif callee in ("square-root", "square_root", "sqrt"):
                     self._compile_verb_expr_wat(expr.operands[0], lines, indent)
                     lines.append(f"{pad}(call $rat_sqrt_exact)")
-                else:
+                elif callee in self.procedures:
                     for arg in expr.operands:
                         self._compile_verb_expr_wat(arg, lines, indent)
                     m_callee = self._mangle_name(callee)
                     lines.append(f"{pad}(call ${m_callee})")
+                else:
+                    self._unsupported(expr, f"WebAssembly does not support builtin or procedure '{callee}'")
 
             elif expr.verb == "NEGATE":
                 self._compile_verb_expr_wat(expr.operands[0], lines, indent)
-                lines.append(f"{pad}(i64.sub (i64.const 0))")
-                # Wait, negate top is num: (sub 0 num) then den stays same
-                # Let's adjust stack: (sub 0 num), den
-                lines.append(f"{pad};; (negate num, keep den)")
-                # Actually, in WAT: (i64.const 0) (i64.const 1) (call $rat_sub)
                 lines.append(f"{pad}(i64.const -1) (i64.const 1) (call $rat_mul)")
 
             elif expr.verb == "COMPARE":
@@ -598,9 +782,15 @@ class WasmCompiler:
                 lines.append(f"{pad}(call $rat_cmp)")
                 lines.append(f"{pad}(i64.extend_i32_u) (i64.const 1)")
 
+            else:
+                self._unsupported(expr, f"WebAssembly does not support math verb '{expr.verb}'")
+
         elif isinstance(expr, TuplePack):
             for el in expr.elements:
                 self._compile_verb_expr_wat(el, lines, indent)
+
+        else:
+            self._unsupported(expr)
 
     def _collect_strings(self, sem_prog: SemanticProgram) -> None:
         def visit_expr(e: VerbExpr) -> None:
@@ -696,10 +886,8 @@ class WasmCompiler:
         return locals_found
 
     def _determine_return_arity(self, proc: ProcedureRecipe) -> int:
-        for v in proc.body:
-            if isinstance(v, ConcludeVerb):
-                return len(v.values)
-        return 1
+        returns = list(self._iter_returns(proc.body))
+        return len(returns[0].values) if returns else 1
 
     def _mangle_name(self, name: str) -> str:
         """Sanitizes names for WASM identifier compatibility ($a-b or cuneiform)."""
